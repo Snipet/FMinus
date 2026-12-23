@@ -415,6 +415,12 @@ Where FMinus differs from C, it is on purpose:
 - **Arithmetic is IEEE single precision**, with no contraction into fused multiply-adds (clang's
   `-ffp-contract=off`), and subnormals as IEEE has them unless the host flushes them (above).
 
+- **A program nests only so deep**, as C lets an implementation decide (its translation limits; C23 5.2.5.2 asks for
+  63 nested parentheses and 127 nested blocks): 256 brackets of a kind (clang's limit, and its error, "bracket nesting
+  level exceeded maximum of 256"), 256 loops, and, for what nests without brackets, 16384 levels of an expression (a
+  sum of 16384 terms, a chain of `?:`) or of statements (a chain of `else if`s): "expression nested too deeply: more
+  than 16384 levels". Within them a program compiles whatever the stack of the thread that asks
+  ([architecture.md](architecture.md), "How deep a program may be").
 - **`main` returns a `float` or a `bool` and takes floats.** C's returns an `int` and takes `argc` and `argv`. An
   FMinus executable reads `main`'s arguments from its command line and prints its result, a float or `true` or
   `false` ([programs.md](programs.md)).

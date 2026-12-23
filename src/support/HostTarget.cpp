@@ -6,6 +6,7 @@
 #include "opt/LoopBudget.h"
 #include "opt/MathKernels.h"
 #include "opt/ZeroInitElision.h"
+#include "support/DeepStack.h"
 #include "support/LLVMInit.h"
 
 #include <llvm/Analysis/TargetLibraryInfo.h>
@@ -194,7 +195,8 @@ namespace fminus
         passes.registerFunctionAnalyses(functions);
         passes.registerLoopAnalyses(loops);
         passes.crossRegisterProxies(loops, functions, cgsccs, modules);
-        passes.buildPerModuleDefaultPipeline(level).run(module, modules);
+        // On a stack of its own: some passes recurse with a chain of values, or with the blocks one dominates.
+        onDeepStack([&] { passes.buildPerModuleDefaultPipeline(level).run(module, modules); });
     }
 
     unsigned polyLanes(const llvm::TargetMachine& machine)

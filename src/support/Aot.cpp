@@ -8,6 +8,7 @@
 #include "ir/CodeGen.h"       // ir::kWebContextSymbol, ir::kFilesContextSymbol
 #include "opt/BoundsCheck.h"
 #include "opt/LoopBudget.h"
+#include "support/DeepStack.h"
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/IR/Constants.h>
@@ -57,7 +58,7 @@ namespace fminus::aot
                 kind == FileKind::Object ? llvm::CodeGenFileType::ObjectFile : llvm::CodeGenFileType::AssemblyFile;
             if (machine.addPassesToEmitFile(passes, *out, nullptr, type))
                 return llvm::createStringError("emitFile: this target machine cannot emit that kind of file");
-            passes.run(module);
+            onDeepStack([&] { passes.run(module); });   // instruction selection recurses
         }
         file.flush();   // not close(): "-" is stdout, which raw_fd_ostream never closes
         if (file.has_error())

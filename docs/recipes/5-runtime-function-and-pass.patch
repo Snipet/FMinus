@@ -260,9 +260,9 @@ index f9ef369..6cb2dfe 100644
  #include "opt/MathKernels.h"
 +#include "opt/Passes.h"
  #include "opt/ZeroInitElision.h"
+ #include "support/DeepStack.h"
  #include "support/LLVMInit.h"
- 
-@@ -94,6 +95,7 @@ namespace fminus
+@@ -95,6 +96,7 @@ namespace fminus
          tuning.SLPVectorization = true;
          raiseSlpThreshold();
          llvm::PassBuilder passes(&machine, tuning);

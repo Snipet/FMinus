@@ -1,12 +1,14 @@
 // src/jit/Jit.cpp
 #include "jit/Jit.h"
 
+#include "support/DeepStack.h"
 #include "support/HostTarget.h"
 #include "support/JitRuntime.h"
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ExecutionEngine/JITEventListener.h>
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
+#include <llvm/ExecutionEngine/Orc/CompileUtils.h>
 #include <llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
@@ -214,6 +216,19 @@ namespace fminus::jit
         private:
             std::shared_ptr<CodeLog> log_;
         };
+
+        // LLJIT's compiler of a module to an object, on a stack of its own (support/DeepStack.h): instruction
+        // selection recurses.
+        class Compiler final : public llvm::orc::TMOwningSimpleCompiler
+        {
+        public:
+            using TMOwningSimpleCompiler::TMOwningSimpleCompiler;
+
+            llvm::Expected<CompileResult> operator()(llvm::Module& module) override
+            {
+                return onDeepStack([&] { return TMOwningSimpleCompiler::operator()(module); });
+            }
+        };
     } // namespace
 
     llvm::Expected<std::unique_ptr<Jit>> Jit::create(llvm::OptimizationLevel level, Modules modules, Linker linker)
@@ -229,6 +244,14 @@ namespace fminus::jit
         const bool coff = builder->getTargetTriple().isOSBinFormatCOFF();
         llvm::orc::LLJITBuilder jitBuilder;
         jitBuilder.setJITTargetMachineBuilder(std::move(*builder));
+        jitBuilder.setCompileFunctionCreator(
+            [](llvm::orc::JITTargetMachineBuilder target)
+                -> llvm::Expected<std::unique_ptr<llvm::orc::IRCompileLayer::IRCompiler>> {
+                auto targetMachine = target.createTargetMachine();
+                if (!targetMachine)
+                    return targetMachine.takeError();
+                return std::make_unique<Compiler>(std::move(*targetMachine));
+            });
         if (linker == Linker::RuntimeDyld)   // as LLJIT makes Windows' (LLJIT::createObjectLinkingLayer)
             jitBuilder.setObjectLinkingLayerCreator(
                 [coff](llvm::orc::ExecutionSession& session,
@@ -288,6 +311,10 @@ namespace fminus::jit
         return jit_->addIRModule(llvm::orc::ThreadSafeModule(std::move(module), std::move(context)));
     }
 
+    // The optimiser and the code generator each go to a deep stack themselves. The rest stays on this thread, as LLJIT
+    // asks the dynamic loader for the process's symbols (dlsym), whose lock the caller may have: a library's static
+    // object that compiles a program as dlopen makes it. Another thread's dlsym would wait for that lock, and the
+    // caller for the thread.
     llvm::Expected<llvm::orc::ExecutorAddr> Jit::lookup(llvm::StringRef name)
     {
         return jit_->lookup(name);

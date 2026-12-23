@@ -2,8 +2,8 @@
 // LLVM's default pipeline at a chosen level (support/HostTarget.h), or takes them optimised already, and defines the
 // FMinus runtime (runtime/Runtime.h).
 //
-// LLJIT compiles lazily, on the thread that looks a symbol up: look up from a background thread, never the audio
-// thread, and hand the address over. Process symbols (libm's sinf for the sin builtin, ...) resolve too; a plugin may
+// LLJIT compiles lazily, when a symbol is looked up: look up from a background thread, never the audio thread, and
+// hand the address over. Process symbols (libm's sinf for the sin builtin, ...) resolve too; a plugin may
 // later want only the runtime's.
 //
 // It also keeps where each function's machine code is (code()), for a host's sampling profiler: as each object links,
@@ -73,7 +73,9 @@ namespace fminus::jit
         // optimised: Modules) and compiled when one of its symbols is first looked up.
         llvm::Error add(std::unique_ptr<llvm::Module> module, std::unique_ptr<llvm::LLVMContext> context);
 
-        // The address of `name` (an FMinus function's name), compiling what it needs on this thread.
+        // The address of `name` (an FMinus function's name), compiling what it needs before it returns. The optimiser
+        // and the code generator run on a stack of their own (support/DeepStack.h), as a program's nesting, or the
+        // length of its functions, may ask for; the linker, and what it asks of the process, on this thread.
         llvm::Expected<llvm::orc::ExecutorAddr> lookup(llvm::StringRef name);
 
         // One function's machine code, as the JIT linked it.

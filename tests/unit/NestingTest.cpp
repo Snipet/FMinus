@@ -1,0 +1,240 @@
+// tests/unit/NestingTest.cpp: programs nested deeply. A tree has an end (ast::kMaxDepth, ast::kMaxLoops) and brackets
+// clang's (256 of a kind): a program past one is an error where it passes it. A program within them compiles whatever
+// the stack of the thread that asks, and computes what it says: what recurses, the code generator, dump(), LLVM's
+// passes and its instruction selection, runs on a stack of its own (support/DeepStack.h), and a tree is destroyed
+// without recursion. DeepProgramTest.cpp, in tests/library/, compiles on small stacks through the public API.
+#include "Compile.h"
+
+#include "support/DeepStack.h"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cfenv>
+#include <cstddef>
+#include <functional>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+#if defined(__linux__)
+#include <fstream>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+using namespace fminus::test;
+
+namespace
+{
+    // `count` times what `piece` gives for 0, 1, 2, ...
+    std::string repeated(int count, const std::function<std::string(int)>& piece)
+    {
+        std::string text;
+        for (int i = 0; i < count; ++i)
+            text += piece(i);
+        return text;
+    }
+
+    std::string repeated(int count, const std::string& piece)
+    {
+        return repeated(count, [&](int) { return piece; });
+    }
+
+    std::string at(const std::string& before)   // where what follows `before`, a program's first line, is
+    {
+        return "test.fm:1:" + std::to_string(before.size() + 1) + ": error: ";
+    }
+
+    // The program's tree, or nothing with its errors.
+    std::optional<fminus::ast::Program> parsed(const std::string& source, std::string& errors)
+    {
+        fminus::Diagnostics diagnostics("test.fm");
+        std::optional<fminus::ast::Program> program = fminus::frontend::parse(source, diagnostics);
+        errors = diagnostics.format();
+        return program;
+    }
+} // namespace
+
+TEST_CASE("brackets of a kind nest 256 deep, as clang's, and the 257th is an error where it opens", "[nesting]")
+{
+    const std::string wrong = "bracket nesting level exceeded maximum of 256\n";
+
+    // The call's own parenthesis is closed when the body's open; the body's brace is one of the braces.
+    const std::string before = "int f(int x) { return ";
+    std::string errors;
+    auto jit = compile(before + std::string(256, '(') + "x" + std::string(256, ')') + "; }", &errors);
+    INFO(errors);
+    REQUIRE(jit);
+    CHECK(lookup<int(int)>(*jit, "f")(7) == 7);
+    CHECK(errorsOf(before + std::string(300, '(') + "x" + std::string(300, ')') + "; }")
+          == at(before + std::string(256, '(')) + wrong);
+    CHECK(errorsOf("int f(int* p) { return " + repeated(300, "p[") + "0" + std::string(300, ']') + "; }")
+          == at("int f(int* p) { return " + repeated(256, "p[") + "p") + wrong);
+
+    jit = compile("int f(int x) " + std::string(256, '{') + " x += 1; return x; " + std::string(256, '}'), &errors);
+    INFO(errors);
+    REQUIRE(jit);
+    CHECK(lookup<int(int)>(*jit, "f")(7) == 8);
+    CHECK(errorsOf("void f() " + std::string(300, '{') + std::string(300, '}'))
+          == at("void f() " + std::string(256, '{')) + wrong);
+
+    // What is closed is not counted, nor the kinds together: 200 parentheses in 200 squares, a hundred times.
+    const std::string once = "x = " + repeated(200, "p[(") + "0" + repeated(200, ")]") + "; ";
+    CHECK(compile("int f(int x, int* p) { " + repeated(3, once) + "return x; }", &errors) != nullptr);
+    CHECK(errors.empty());
+
+    // An #if's parentheses are the preprocessor's (its own limit, Preprocessor.cpp), and none of the program's.
+    CHECK(compile("#if " + std::string(200, '(') + "1" + std::string(200, ')') + "\nint f() { return ("
+                      + std::string(200, '(') + "1" + std::string(200, ')') + "); }\n#endif\n",
+                  &errors)
+          != nullptr);
+    CHECK(errors.empty());
+}
+
+TEST_CASE("an expression nests 16384 levels deep without brackets, computes as written, and no deeper", "[nesting]")
+{
+    constexpr int kMost = fminus::ast::kMaxDepth;
+    std::string errors;
+
+    // A sum of 8000 terms, 8000 levels: the first operator's node is the innermost.
+    auto jit = compile("int f(int x) { return x" + repeated(8000, [](int i) { return " + " + std::to_string(i); })
+                           + "; }\n"
+                             "int g(int x) { return " + repeated(8001, "- ") + "x; }\n"
+                             "int h(int x) { return " + repeated(4000, [](int i) {
+                                   return "x == " + std::to_string(i) + " ? " + std::to_string(2 * i + 1) + " : ";
+                               }) + "-1; }\n",
+                       &errors);
+    INFO(errors);
+    REQUIRE(jit);
+    CHECK(lookup<int(int)>(*jit, "f")(5) == 5 + 7999 * 8000 / 2);
+    CHECK(lookup<int(int)>(*jit, "g")(5) == -5);
+    CHECK(lookup<int(int)>(*jit, "h")(3999) == 7999);
+    CHECK(lookup<int(int)>(*jit, "h")(4000) == -1);
+
+    // The tree of the deepest expression, made, printed and destroyed; and of one level more, an error at the
+    // operator that makes it (a chain that reads from the left), or at the operand's side of one (from the right).
+    const std::string wrong = "expression nested too deeply: more than 16384 levels\n";
+    const std::string before = "int f(int x) { return x";
+    REQUIRE(parsed(before + repeated(kMost - 1, " + x") + "; }", errors));
+    CHECK(errors.empty());
+    CHECK_FALSE(parsed(before + repeated(kMost, " + x") + "; }", errors));
+    CHECK(errors == at(before + repeated(kMost - 1, " + x") + " ") + wrong);
+    CHECK_FALSE(parsed(before + repeated(10 * kMost, " + x") + "; }", errors));
+    CHECK(errors == at(before + repeated(kMost - 1, " + x") + " ") + wrong);
+    const std::string prefix = "int f(int x) { return ";
+    REQUIRE(parsed(prefix + repeated(kMost - 1, "~") + "x; }", errors));
+    CHECK_FALSE(parsed(prefix + repeated(kMost + 9, "~") + "x; }", errors));
+    CHECK(errors == at(prefix + repeated(9, "~")) + wrong);
+    CHECK_FALSE(parsed(prefix + repeated(kMost, "x ? x : ") + "x; }", errors));
+    CHECK(errors == at(prefix + "x ") + wrong);
+
+    // A run of prefix operators longer than the parser keeps waiting ends there, not at its last.
+    CHECK_FALSE(parsed(prefix + repeated(1000000, "- ") + "x; }", errors));
+    CHECK(errors.ends_with(": error: nested too deeply: more than 16384 levels\n"));
+
+    // The most the parser keeps waiting: the deepest expression in the deepest statement.
+    const std::string both = "void f(int x, int* y) { " + repeated(kMost - 1, "if (x) ; else ") + "*y = "
+                             + repeated(kMost - 2, "x ? x : ") + "x";
+    REQUIRE(parsed(both + "; }", errors));
+    CHECK(errors.empty());
+
+    // A syntax error after a deep expression: what the parser held is destroyed.
+    CHECK_FALSE(parsed(before + repeated(kMost - 1, " + x") + "; ) }", errors));
+    CHECK(errors.contains("syntax error, unexpected )"));
+}
+
+TEST_CASE("a chain of else ifs is as long as an expression is deep, and loops nest 256 deep", "[nesting]")
+{
+    std::string errors;
+    auto jit = compile("int f(int x) { "
+                           + repeated(3000, [](int i) {
+                                 return "if (x == " + std::to_string(i) + ") return " + std::to_string(i + 7)
+                                        + "; else ";
+                             })
+                           + "return -1; }",
+                       &errors);
+    INFO(errors);
+    REQUIRE(jit);
+    CHECK(lookup<int(int)>(*jit, "f")(2999) == 3006);
+    CHECK(lookup<int(int)>(*jit, "f")(3000) == -1);
+
+    const std::string before = "void f(int x) { ";
+    const std::string branch = "if (x) ; else ";
+    REQUIRE(parsed(before + repeated(fminus::ast::kMaxDepth - 1, branch) + "x = 1; }", errors));
+    CHECK_FALSE(parsed(before + repeated(fminus::ast::kMaxDepth + 1, branch) + "x = 1; }", errors));
+    CHECK(errors == at(before + branch) + "statement nested too deeply: more than 16384 levels\n");
+
+    // Loops: LLVM's time grows with the cube of their nesting. A body without braces has no bracket to count.
+    const std::string loop = "while (x) ";
+    REQUIRE(parsed(before + repeated(256, loop) + "--x; }", errors));
+    CHECK_FALSE(parsed(before + repeated(258, loop) + "--x; }", errors));
+    CHECK(errors == at(before + loop) + "loops nested too deeply: more than 256 levels\n");
+    CHECK_FALSE(parsed(before + repeated(300, "if (x) for (int i = 0; i < x; ++i) ") + "--x; }", errors));
+    CHECK(errors.ends_with("loops nested too deeply: more than 256 levels\n"));
+}
+
+TEST_CASE("a deep tree is printed whole, and a label's statement counts", "[nesting]")
+{
+    std::string errors;
+    const auto program = parsed("int f(int x) { switch (x) " + repeated(3000, [](int i) {
+                                    return "case " + std::to_string(i) + ": ";
+                                }) + "return " + repeated(3000, "!") + "x; return 0; }", errors);
+    INFO(errors);
+    REQUIRE(program);
+    const std::string text = fminus::ast::dump(*program);
+    CHECK(text.contains("(case 2999\n"));
+    CHECK(text.contains(repeated(3000, "(! ") + "x" + std::string(3000, ')')));
+    CHECK(program->functions[0].body[0].depth == 3002);   // the switch, its labels, the return
+}
+
+TEST_CASE("work on the deep stack gives its result, or its exception, in the caller's floating-point mode", "[nesting]")
+{
+    CHECK(fminus::onDeepStack([] { return 42; }) == 42);
+    CHECK_THROWS_AS(fminus::onDeepStack([]() -> int { throw std::runtime_error("no"); }), std::runtime_error);
+
+    std::thread::id outer;
+    std::thread::id inner;
+    fminus::onDeepStack([&] {
+        outer = std::this_thread::get_id();
+        fminus::onDeepStack([&] { inner = std::this_thread::get_id(); });   // where it is
+    });
+    CHECK(outer != std::this_thread::get_id());
+    CHECK(inner == outer);
+
+    const int before = std::fegetround();
+    REQUIRE(std::fesetround(FE_UPWARD) == 0);
+    const int within = fminus::onDeepStack([] { return std::fegetround(); });
+    std::fesetround(before);
+    CHECK(within == FE_UPWARD);
+
+    // More stack than any thread has unasked: 128 MiB, a page of each touched.
+    const auto deep = [](auto self, int levels) -> int {
+        volatile char room[4096];
+        room[0] = static_cast<char>(levels);
+        return levels == 0 ? room[0] : self(self, levels - 1) + (room[0] == static_cast<char>(levels) ? 1 : 0);
+    };
+    CHECK(fminus::onDeepStack([&] { return deep(deep, 30000); }) == 30000);
+}
+
+#if defined(__linux__)
+TEST_CASE("the deep stack takes the memory it touches in a process that locks its memory", "[nesting]")
+{
+    // With mlockall(MCL_FUTURE) Linux reads a mapping's pages in as soon as they may be written: all 256 MB of a stack
+    // that pthread_create maps.
+    const auto resident = [] {   // in MB
+        std::ifstream file("/proc/self/statm");
+        long total = 0;
+        long pages = 0;
+        file >> total >> pages;
+        return pages * (sysconf(_SC_PAGESIZE) / 1024) / 1024;
+    };
+    if (mlockall(MCL_FUTURE) != 0)
+        SKIP("this process may not lock its memory");
+    const long before = resident();
+    const long within = fminus::onDeepStack(resident);
+    munlockall();
+    REQUIRE(before > 0);
+    CHECK(within - before < 32);
+}
+#endif

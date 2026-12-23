@@ -10378,8 +10378,8 @@ at the next `;`, so one run reports several syntax errors. `tests/smoke/calc/Cal
 source in an AOT executable. Every node already carries a `SourceLocation`. For JIT'd code, ORC can register debug
 objects with the debugger (`llvm::orc::enableDebuggerSupport`).
 
-**Compile time.** The JIT compiles on the thread that looks a symbol up, and a plugin needs that to be fast and
-predictable. Measure the time from `parse` to `lookup` for real programs. The levers are the optimisation level,
+**Compile time.** The JIT compiles while the thread that looks a symbol up waits, and a plugin needs that to be fast
+and predictable. Measure the time from `parse` to `lookup` for real programs. The levers are the optimisation level,
 LLJIT's concurrent compilation, and caching objects between runs (`llvm::ObjectCache`). Knob versioning (recipe 16)
 is one more: a method it copies takes about twice as long to compile, and `knobVersions` caps it.
 

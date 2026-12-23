@@ -502,7 +502,36 @@ namespace fminus::ast
     };
 
     struct Expr;
-    using ExprPtr = std::unique_ptr<Expr>;
+    struct Stmt;
+
+    // How deep a tree may be. What walks one, the code generator and dump(), recurses, some C++ frames a level, on a
+    // stack made for this depth (support/DeepStack.h): so a tree has an end, and a program past it an error, at the
+    // node that passes it. Brackets nest at most 256 deep, each kind, as clang's do (Lexer.l); these are for what
+    // nests without them.
+    //   kMaxDepth   an expression's levels: a left-associated chain's operands (`a + b + c + d` is four levels), and
+    //               those of ?:, of assignments, of unary operators and casts; and, apart from them, a statement's in
+    //               statements: the branches of a chain of else ifs. A level takes up to 2.2 KB of the stack, so the
+    //               deepest tree, both at once, under a quarter of it (docs/architecture.md).
+    //   kMaxLoops   loops in loops. LLVM's time grows with the cube of their nesting: seconds at 256, hours at 2000.
+    inline constexpr int kMaxDepth = 16384;
+    inline constexpr int kMaxLoops = 256;
+
+    // What makeExpr and Stmt's constructor throw for a node past those: frontend::parse() reports it, and stops.
+    struct TooDeep
+    {
+        SourceLocation location;
+        std::string message;
+    };
+
+    // The nodes' owners. A tree is destroyed wherever its Program is, on a thread of any stack: a node's destruction,
+    // which destroys the nodes it owns, goes a few calls deep and leaves the rest to the first of them (Ast.cpp).
+    struct Release
+    {
+        void operator()(Expr* expr) const noexcept;
+        void operator()(Stmt* stmt) const noexcept;
+    };
+    using ExprPtr = std::unique_ptr<Expr, Release>;
+    using StmtPtr = std::unique_ptr<Stmt, Release>;
 
     // A constant as written, f suffix included. An integer constant (2, 010 in octal, 0x1F in hex: no point and no
     // exponent) is an int, as in C. Any other is a float, which the code generator rounds once, straight to float (in
@@ -702,9 +731,9 @@ namespace fminus::ast
                      IndexExpr, SizeofExpr, StringExpr, JsonExpr>
             node;
         std::optional<SourceLocation> opening = std::nullopt;
+        int depth = 1;           // its levels, its own among them (makeExpr)
+        Expr* next = nullptr;    // Release's: the next one waiting to be destroyed
     };
-
-    struct Stmt;
 
     // A braced list inside an initialiser list: `{1, 2}` in `float g[2][2] = {{1, 2}, {3, 4}};`, a row's. The list
     // keeps its values in order, braced or not (DeclStmt::list); a Brace says which of them it holds, `count` from
@@ -780,8 +809,6 @@ namespace fminus::ast
     struct EmptyStmt
     {
     };
-
-    using StmtPtr = std::unique_ptr<Stmt>;
 
     // `if (condition) thenBranch [else elseBranch]`. A float condition is `!= 0`, as in C. C2y's (N3356) declaration in
     // its head, `if (int n = count(); n > 0)`, is `init`, its names in scope from their declaration to the end of the
@@ -985,16 +1012,23 @@ namespace fminus::ast
 
     struct Stmt
     {
+        using Node = std::variant<DeclStmt, ExprStmt, ReturnStmt, BlockStmt, EmptyStmt, IfStmt, WhileStmt, ForStmt,
+                                  BreakStmt, ContinueStmt, SwitchStmt, CaseStmt, DefaultStmt, EnumStmt, ParallelForStmt,
+                                  ParallelBlockStmt, DeferStmt, ServeStmt, ReplyStmt, WhenStmt, WithinStmt>;
+
+        Stmt() = default;
+        Stmt(SourceLocation location, Node node);   // throws TooDeep
+
         SourceLocation location;
-        std::variant<DeclStmt, ExprStmt, ReturnStmt, BlockStmt, EmptyStmt, IfStmt, WhileStmt, ForStmt, BreakStmt,
-                     ContinueStmt, SwitchStmt, CaseStmt, DefaultStmt, EnumStmt, ParallelForStmt, ParallelBlockStmt,
-                     DeferStmt, ServeStmt, ReplyStmt, WhenStmt, WithinStmt>
-            node;
+        Node node;
+        int depth = 1;           // its levels of statements, its own among them
+        int loops = 0;           // how many loops deep the loops in it nest, itself among them
+        Stmt* next = nullptr;    // Release's
     };
 
     inline StmtPtr own(Stmt stmt)
     {
-        return std::make_unique<Stmt>(std::move(stmt));
+        return StmtPtr(new Stmt(std::move(stmt)));
     }
 
     // A parameter is a variable of the function's outermost block, as in C: assignable unless const. A prototype may
@@ -1091,10 +1125,13 @@ namespace fminus::ast
         std::vector<Constant> constants;   // the top level's, in source order
     };
 
+    // `expr` with its depth worked out from its parts'. Throws TooDeep.
+    ExprPtr measured(ExprPtr expr);
+
     template <typename Node>
     ExprPtr makeExpr(SourceLocation location, Node node)
     {
-        return std::make_unique<Expr>(Expr{location, std::move(node), std::nullopt});
+        return measured(ExprPtr(new Expr{location, std::move(node)}));
     }
 
     // The type's name, as clang writes it in its messages: `float`, `poly float`, `const float *`.

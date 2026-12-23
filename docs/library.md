@@ -32,8 +32,13 @@ gain(in, out, n, 0.5f);                                       // one call a bloc
   program's LLVM IR to keep as text (below), `loopBudget` whether its loops count against a budget (`false`;
   below), `boundsCheck` whether its accesses are checked against their arrays (`false`; below), and `defines` the
   macros for its `#if`s (below). The header says what each costs.
-- **Threads.** `compile()` and the first look-up of each function run LLVM's optimiser and code generator on the
-  calling thread: they take milliseconds and allocate. Different programs may compile on different threads at once.
+- **Threads.** `compile()` and the first look-up of each function run LLVM's optimiser and code generator while the
+  calling thread waits: they take milliseconds and allocate. What recurses with a program's nesting runs on threads
+  of FMinus's own with a stack of 256 MB (address space, not memory, in a process that has called `mlockall` too), made
+  for the call and gone when it returns, so a host may compile on a thread with a small stack; the include resolver is
+  called on the thread that called `compile()`. The call waits for those threads, and a new one may need the dynamic
+  loader's lock, so never compile where the caller holds it (in Windows' `DllMain`, or in the constructor of a
+  library's static object, as the library loads): the two would wait for ever. Different programs may compile on different threads at once.
   In a plugin, compile off the audio thread and hand the pointer over (below). A program's `parallel for` and
   `parallel { }` run on FMinus's pool, shared by every `Program` in the process: the first with a region starts it
   when it compiles (a thread for each core but one) and the last one's destructor stops it. The thread that calls the
@@ -197,7 +202,7 @@ These are constraints a plugin runs into. `examples/plugin/`, a JUCE plugin, mee
   then executed: `com.apple.security.cs.allow-jit` (for `MAP_JIT`) or `allow-unsigned-executable-memory`. A plugin
   runs in its host's process and has only the host's entitlements, so check each target DAW early. Unsigned test
   executables (this repository's) are unaffected.
-- **Real time.** LLJIT compiles lazily, on the thread that looks a symbol up. Compile and look up on a background
+- **Real time.** LLJIT compiles lazily, when a symbol is looked up. Compile and look up on a background
   thread (the plugin does both in `prepareToPlay`), hand the function pointer to the audio thread atomically, and keep
   JIT'd code free of allocation and locks: mark the functions the audio thread calls `[[clang::nonblocking]]`, and
   FMinus refuses any that could reach `malloc` or `free` ([extending.md](extending.md), recipe 11). A host
