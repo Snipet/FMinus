@@ -59,7 +59,8 @@ namespace fminus::opt
 
     // Counts down the budget in every function of a module that has the flag (LoopBudget.cpp says how), at every
     // level: -O0's code loops too, and ScalarEvolution counts none of its loops there (their counters are in memory),
-    // so each counts a branch back at a time.
+    // so each counts a branch back at a time; and so does each loop of a function that the optimiser left alone for a
+    // chain of values too long for it (opt/LongChains.h).
     struct LoopBudgetPass : llvm::PassInfoMixin<LoopBudgetPass>
     {
         llvm::PreservedAnalyses run(llvm::Module& module, llvm::ModuleAnalysisManager& analyses);

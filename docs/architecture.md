@@ -259,7 +259,9 @@ is no error a compiler can report: it ends the process. 512 KB hold a sum of 730
   in the pipeline, and leaves a function with one of more than 65536 steps (`opt::kMostSteps`; 32 MB, half of the
   smaller stack) as it is from there on: marked `optnone` and `"fminus-long-chain"`, which `--emit ll` shows, and its
   module's code generated as at `-O0`. It gives the same results, more slowly, and it compiles sooner: LLVM took 50 s
-  over 80,000 steps and now takes 2 s, and the 285 KB above take 17 s (all on a busy machine).
+  over 80,000 steps and now takes 2 s, and the 285 KB above take 17 s (all on a busy machine). FMinus's own passes that
+  LLVM may not skip run on such a function too, and the loop budget's asks ScalarEvolution nothing of it, which goes
+  down the chain a loop's end is worked out by.
 
 Three more limits keep a few lines from multiplying into more than a machine has:
 

@@ -87,6 +87,7 @@
 #include "opt/LoopBudget.h"
 
 #include "opt/EarlyReturn.h"
+#include "opt/LongChains.h"
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/STLExtras.h>
@@ -339,8 +340,13 @@ namespace fminus::opt
             // since C lets the optimiser assume that never happens: such a loop is charged the count it was assumed
             // to have. A count that is not cheap to compute where the loop starts (one that changes with an outer
             // loop's iteration, a triangle's inner loop, or a long expression) counts a branch at a time instead.
+            //
+            // A function with a chain of values too long for LLVM (opt/LongChains.h) is not asked for counts:
+            // ScalarEvolution goes down the chain that a loop's end is computed from by recursion, and may run out of
+            // the compiler's stack. Its loops all count a branch back at a time, as at -O0.
             void plan()
             {
+                const bool asks = !leftAlone(function_);
                 llvm::DominatorTree tree(function_);
                 llvm::LoopInfo loops(tree);
                 for (llvm::Loop* loop : loops.getLoopsInPreorder())
@@ -363,7 +369,7 @@ namespace fminus::opt
                     work.append(cycle->children().begin(), cycle->children().end());
                     llvm::BasicBlock* header = cycle->getHeader();
                     llvm::Loop* loop = cycle->isReducible() ? loops.getLoopFor(header) : nullptr;
-                    if (loop != nullptr && loop->getHeader() == header)
+                    if (asks && loop != nullptr && loop->getHeader() == header)
                     {
                         if (llvm::Value* count = countOf(*loop, evolution, expander))
                         {

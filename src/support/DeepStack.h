@@ -15,7 +15,8 @@
 //
 // What bounds the recursion: a syntax tree is at most ast::kMaxDepth levels deep (frontend/Ast.h), which take less than
 // a quarter of the stack; and a function with a chain of values longer than opt::kMostSteps, which would take an eighth
-// of it, is not optimised (opt/LongChains.h). docs/architecture.md, "How deep a program may be", has the measurements.
+// of it, is not optimised, nor asked how often its loops run (opt/LongChains.h). docs/architecture.md, "How deep a
+// program may be", has the measurements.
 //
 // No LLVM here: llvm::thread takes a stack size too, but ends the process when it cannot start a thread.
 #pragma once

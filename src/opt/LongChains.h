@@ -19,6 +19,7 @@
 
 namespace llvm
 {
+    class Function;
     class Module;
     class PassInstrumentationCallbacks;
     class TargetMachine;
@@ -37,9 +38,15 @@ namespace fminus::opt
     // blocks, so it costs any other nothing. A loop's chain counts once, from its phi to its end.
     void leaveLongChains(llvm::PassInstrumentationCallbacks& callbacks);
 
-    // While it lives, `machine` generates code at -O0 if `module` has a function left alone (optnone does not keep the
-    // code generator from every analysis that recurses, and at a higher level its time grows with the square of a
-    // block's length).
+    // Whether `function` was left alone so: ScalarEvolution, which recurses, is not to be asked of it either.
+    bool leftAlone(const llvm::Function& function);
+
+    // Whether `module` has a function left alone, and so is given -O0's machine code (PlainCode).
+    bool hasPlainCode(const llvm::Module& module);
+
+    // While it lives, `machine` generates code at -O0 if `module` hasPlainCode() (optnone does not keep the code
+    // generator from every analysis that recurses, and at a higher level its time grows with the square of a block's
+    // length).
     class PlainCode
     {
     public:

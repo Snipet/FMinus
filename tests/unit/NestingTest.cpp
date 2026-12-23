@@ -10,6 +10,8 @@
 
 #include "fminus/Config.h"   // FMINUS_HAS_JSON
 #include "opt/LongChains.h"
+#include "opt/LoopBudget.h"
+#include "runtime/Runtime.h"
 #include "support/DeepStack.h"
 #include "support/HostTarget.h"
 
@@ -18,6 +20,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/Target/TargetMachine.h>
 
+#include <algorithm>
 #include <cfenv>
 #include <cstddef>
 #include <functional>
@@ -25,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #if defined(__linux__)
 #include <fstream>
@@ -60,6 +64,26 @@ namespace
                               return "M" + std::to_string(i) + " " + static_cast<char>('a' + f) + "; ";
                           }) + "};\n";
                });
+    }
+
+    // How much of the calling thread's stack has been used, in MB; 0 where nothing here can tell.
+    std::size_t stackTouched()
+    {
+#if defined(__linux__)
+        pthread_attr_t attributes;
+        void* low = nullptr;
+        std::size_t bytes = 0;
+        REQUIRE(pthread_getattr_np(pthread_self(), &attributes) == 0);
+        pthread_attr_getstack(&attributes, &low, &bytes);
+        pthread_attr_destroy(&attributes);
+        std::vector<unsigned char> pages(bytes / static_cast<std::size_t>(sysconf(_SC_PAGESIZE)));
+        REQUIRE(mincore(low, bytes, pages.data()) == 0);
+        return static_cast<std::size_t>(std::count_if(pages.begin(), pages.end(), [](unsigned char page) {
+                   return (page & 1) != 0;
+               })) * static_cast<std::size_t>(sysconf(_SC_PAGESIZE)) >> 20;
+#else
+        return 0;
+#endif
     }
 
     std::string at(const std::string& before)   // where what follows `before`, a program's first line, is
@@ -348,6 +372,50 @@ TEST_CASE("a function left as it is computes as written", "[nesting]")
     CHECK(x < 1.21f);
     CHECK(lookup<int(int, int)>(*jit, "twice")(5, 100)
           == lookup<int(int, int, int)>(*jit, "twiceLoop")(5, 100, statements));
+}
+
+TEST_CASE("a loop to an end that a long chain works out is stopped by its budget", "[nesting][budget]")
+{
+    // The pass that counts loops comes last, to a function left as it is too. It asked ScalarEvolution how many times
+    // such a loop runs, which goes down the whole chain, half a kilobyte of stack a statement here: 1.2 million steps,
+    // 220 KB of text, overran the 256 MB. Such a function's loops count a branch back at a time.
+    const int statements = static_cast<int>(fminus::opt::kMostSteps) / 2 + 100;   // an even number: n is n again
+    const std::string source = "int f(const int* a, int n, int m) { " + repeated(statements, "n = (n ^ 1) + m;\n")
+                               + "int s = 0; for (int i = 0; i < n; ++i) s += a[i & 3]; return s; }";
+    fminus::ir::Options options;
+    options.loopBudget = true;
+    const std::vector<int> a{1, 2, 3, 4};
+    for (const llvm::OptimizationLevel level :
+         {llvm::OptimizationLevel::O1, llvm::OptimizationLevel::O2, llvm::OptimizationLevel::O3})
+    {
+        INFO("-O" << static_cast<int>(fminus::codeGenLevel(level)));
+        fminus::Diagnostics diagnostics("test.fm");
+        const auto program = fminus::frontend::parse(source, diagnostics);
+        REQUIRE(program);
+        auto context = std::make_unique<llvm::LLVMContext>();
+        std::unique_ptr<llvm::Module> module = fminus::ir::lower(*program, *context, diagnostics, options);
+        REQUIRE(module);
+        const auto machine = llvm::cantFail(fminus::hostTargetMachine(fminus::codeGenLevel(level)));
+        fminus::prepareModule(*module, *machine);
+        const std::size_t touched = fminus::onDeepStack([&] {   // the optimiser stays on the stack it is called on
+            fminus::optimiseModule(*module, *machine, level);
+            return stackTouched();
+        });
+        CHECK(touched < 8);   // MB: ScalarEvolution took 15
+        CHECK(module->getFunction("f")->hasOptNone());
+
+        auto jit = llvm::cantFail(fminus::jit::Jit::create(level, fminus::jit::Jit::Modules::Optimised));
+        llvm::cantFail(jit->add(std::move(module), std::move(context)));
+        auto* f = lookup<int(const int*, int, int)>(*jit, "f");
+        auto& budget = *lookup<fminus_rt_loop_budget_state>(*jit, fminus::opt::kLoopBudgetSymbol);
+        budget = {1000, 0};
+        CHECK(f(a.data(), 100, 0) == 250);
+        CHECK(budget.stopped == 0);
+        budget = {1000, 0};
+        CHECK(f(a.data(), 1'000'000'000, 0) == 0);
+        CHECK(budget.stopped == 1);
+        CHECK(budget.left == -1);
+    }
 }
 
 TEST_CASE("work on the deep stack gives its result, or its exception, in the caller's floating-point mode", "[nesting]")

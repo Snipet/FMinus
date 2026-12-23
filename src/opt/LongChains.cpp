@@ -70,7 +70,7 @@ namespace fminus::opt
                 function = (*loop)->getHeader()->getParent();
             if (function == nullptr)
                 return true;   // a pass over the module or the call graph
-            if (function->hasFnAttribute(kLeft))
+            if (leftAlone(*function))
                 return false;
             if ((pass != "InstCombinePass" && pass != "JumpThreadingPass") || !isTooDeep(*function))
                 return true;
@@ -81,10 +81,20 @@ namespace fminus::opt
         });
     }
 
+    bool leftAlone(const llvm::Function& function)
+    {
+        return function.hasFnAttribute(kLeft);
+    }
+
+    bool hasPlainCode(const llvm::Module& module)
+    {
+        return llvm::any_of(module, leftAlone);
+    }
+
     PlainCode::PlainCode(const llvm::Module& module, llvm::TargetMachine& machine)
         : machine_(machine), level_(machine.getOptLevel()), options_(machine.Options)
     {
-        if (llvm::any_of(module, [](const llvm::Function& function) { return function.hasFnAttribute(kLeft); }))
+        if (hasPlainCode(module))
             machine.setOptLevel(llvm::CodeGenOptLevel::None);
     }
 

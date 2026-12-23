@@ -5179,7 +5179,9 @@ invariant, of at most 64 bits and 12 terms, with no recurrence of an outer loop 
 = 0; j < i; ++j)`, whose count changes every outer iteration, would make the expander add an induction variable to the
 outer loop), and safe to compute where the loop starts (no division by what may be zero). Any other counts a branch
 back at a time, and so does every loop at `-O0`, whose counters live in memory where ScalarEvolution cannot follow
-them. A loop the pass charged runs all of its iterations or none: the charge fails before the first.
+them, and every loop of a function with a chain of values too long for the optimiser (`opt/LongChains.h`), which
+ScalarEvolution would follow by recursion past the end of the compiler's stack. A loop the pass charged runs all of its
+iterations or none: the charge fails before the first.
 
 Why charge it rather than count. The first version counted every loop at its branches back, and paid for it where it
 hurts, in the inner loops: a synth's loop over its eight voices, a sample at a time (`examples/voices/`), took 9% longer
