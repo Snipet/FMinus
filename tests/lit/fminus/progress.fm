@@ -5,6 +5,9 @@
 // mustprogress, which C does not imply.
 // RUN: fminus %s -O0 | FileCheck %s
 // RUN: fminus %s -O2 | FileCheck %s --check-prefix=OPT
+// With the loop budget none is assumed to end: the budget stops one that does not (opt/LoopBudget.h).
+// RUN: fminus %s -O0 --loop-budget 0 | FileCheck %s --check-prefix=BUDGET
+// BUDGET-NOT: llvm.loop.mustprogress
 
 // The Collatz steps from n, which no one has proved always end, for nothing: n is a copy.
 void steps(int n)

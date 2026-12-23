@@ -102,8 +102,10 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/GEPNoWrapFlags.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Module.h>
@@ -227,12 +229,12 @@ namespace fminus::opt
                 }
 
                 // A loop with a count counts it before it starts; any other cycle counts one at each branch back.
-                for (const auto& [preheader, header, count] : charges_)
+                for (const auto& [preheader, header, count, assumed] : charges_)
                 {
                     const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(count);
                     if (constant != nullptr && constant->isZero())
                         continue;   // it never branches back
-                    countDown(preheader->getTerminator(), header, count);
+                    countDown(preheader->getTerminator(), header, count, assumed);
                 }
                 for (const auto& [header, latches] : backs_)
                 {
@@ -334,11 +336,19 @@ namespace fminus::opt
             // voices, a sample at a time, took 9% longer) and splits a vectorised loop's one block in two, which the
             // code generator schedules worse (a loop of tanhf, 9% longer). The count is what the loop will take: its
             // exits all have counts (one that leaves on a condition of the data, a `break`, has none), and the
-            // optimiser's loops follow it (the vectoriser's trip count, IndVarSimplify's exit test). What it cannot
-            // be is a loop that runs for ever only through undefined behaviour, an int that overflows past its end,
-            // since C lets the optimiser assume that never happens: such a loop is charged the count it was assumed
-            // to have. A count that is not cheap to compute where the loop starts (one that changes with an outer
-            // loop's iteration, a triangle's inner loop, or a long expression) counts a branch at a time instead.
+            // optimiser's loops follow it (the vectoriser's trip count, IndVarSimplify's exit test). A count that is
+            // not cheap to compute where the loop starts (one that changes with an outer loop's iteration, a triangle's
+            // inner loop, or a long expression) counts a branch at a time instead.
+            //
+            // A count must not rest on what C leaves undefined, or a loop that steps past its end would be charged what
+            // it was assumed to take, once, and run for ever. An int wraps in a program with the budget (ir/Lowering.h,
+            // wraps_), so `for (int i = 7; i != 0; i -= 2)` has no count, or the one it takes to come round to it. A
+            // pointer is assumed to stay in its array (its GEPs' flags), so that `for (const float* q = p; q != p + 7;
+            // q += 2)` has one that it does not keep. So the counts are worked out without the GEPs' flags; a loop that
+            // then has none counts a branch back at a time, and where it has one with them, it must have as much left
+            // before it starts too: a loop up to an end below its start stops there, not once it has written its way
+            // through memory. IR written by hand whose integer arithmetic is nsw is charged the count it is assumed to
+            // have.
             void plan()
             {
                 llvm::DominatorTree tree(function_);
@@ -350,6 +360,16 @@ namespace fminus::opt
                 }
                 llvm::CycleInfo cycles;
                 cycles.compute(function_);
+                std::vector<std::pair<llvm::GetElementPtrInst*, llvm::GEPNoWrapFlags>> addresses;
+                for (llvm::Instruction& instruction : llvm::instructions(function_))
+                {
+                    auto* address = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction);
+                    if (address == nullptr || address->getNoWrapFlags() == llvm::GEPNoWrapFlags::none())
+                        continue;
+                    addresses.emplace_back(address, address->getNoWrapFlags());
+                    address->setNoWrapFlags(llvm::GEPNoWrapFlags::none());
+                }
+                std::vector<llvm::Loop*> uncounted;
                 llvm::AssumptionCache assumptions(function_);
                 llvm::TargetLibraryInfoImpl libraryInfo(function_.getParent()->getTargetTriple());
                 llvm::TargetLibraryInfo library(libraryInfo, &function_);
@@ -367,9 +387,10 @@ namespace fminus::opt
                     {
                         if (llvm::Value* count = countOf(*loop, evolution, expander))
                         {
-                            charges_.push_back({loop->getLoopPreheader(), header, count});
+                            charges_.push_back({loop->getLoopPreheader(), header, count, false});
                             continue;
                         }
+                        uncounted.push_back(loop);
                     }
                     llvm::SmallVector<llvm::BasicBlock*, 4> latches;
                     for (llvm::BasicBlock* pred : llvm::predecessors(header))
@@ -378,6 +399,17 @@ namespace fminus::opt
                             latches.push_back(pred);
                     }
                     backs_.emplace_back(header, std::move(latches));
+                }
+                for (const auto& [address, flags] : addresses)
+                    address->setNoWrapFlags(flags);
+                if (addresses.empty() || uncounted.empty())
+                    return;
+                llvm::ScalarEvolution assuming(function_, library, assumptions, tree, loops);
+                llvm::SCEVExpander assumed(assuming, "budget.assumed", false);
+                for (llvm::Loop* loop : uncounted)
+                {
+                    if (llvm::Value* count = countOf(*loop, assuming, assumed))
+                        charges_.push_back({loop->getLoopPreheader(), loop->getHeader(), count, true});
                 }
             }
 
@@ -408,12 +440,13 @@ namespace fminus::opt
             }
 
             // Replaces `branch`, an unconditional branch to `next`, by a count of `count` (an i64), and a branch to
-            // the stop when the count goes below zero.
-            void countDown(llvm::Instruction* branch, llvm::BasicBlock* next, llvm::Value* count)
+            // the stop when the count goes below zero; `only` checks that it would not, and takes nothing.
+            void countDown(llvm::Instruction* branch, llvm::BasicBlock* next, llvm::Value* count, bool only = false)
             {
                 llvm::IRBuilder<> at(branch);
                 llvm::Value* left = at.CreateSub(at.CreateLoad(i64_, slot_), count, "budget.left");
-                at.CreateStore(left, slot_);
+                if (!only)
+                    at.CreateStore(left, slot_);
                 llvm::Value* out = at.CreateICmpSLT(left, llvm::ConstantInt::get(i64_, 0), "budget.out");
                 at.CreateCondBr(out, stopBlock(), next, unlikely_);
                 branch->eraseFromParent();
@@ -462,12 +495,15 @@ namespace fminus::opt
             llvm::BasicBlock* stop_ = nullptr;
             llvm::BasicBlock* unwind_ = nullptr;
             // What plan() found: the loops charged their count before they start (the preheader, the header and the
-            // count), and the cycles counted a branch back at a time (the header, and the blocks that branch back).
+            // count), and the cycles counted a branch back at a time (the header, and the blocks that branch back). A
+            // count that rests on what C leaves undefined (`assumed`) is checked there and not charged, and its loop is
+            // one of the others too.
             struct Charge
             {
                 llvm::BasicBlock* preheader;
                 llvm::BasicBlock* header;
                 llvm::Value* count;
+                bool assumed;
             };
             std::vector<Charge> charges_;
             std::vector<std::pair<llvm::BasicBlock*, llvm::SmallVector<llvm::BasicBlock*, 4>>> backs_;

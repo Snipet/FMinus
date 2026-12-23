@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -153,6 +154,11 @@ TEST_CASE("a parallel for runs each iteration once, whatever its range", "[paral
                        "    parallel for (int i = 0; i <= n; i += 1)\n"
                        "        out[i] = 1;\n"
                        "}\n"
+                       "void last(float* out, int first, int last)\n"
+                       "{\n"
+                       "    parallel for (int i = first; i <= last; ++i)\n"
+                       "        out[i - first] = 1;\n"
+                       "}\n"
                        "void odd(float* out, int n)\n"   // continue ends the iteration
                        "{\n"
                        "    parallel for (int i = 0; i < n; ++i)\n"
@@ -186,6 +192,12 @@ TEST_CASE("a parallel for runs each iteration once, whatever its range", "[paral
     lookup<void(float*, int)>(*jit, "through")(through.data(), 10);
     CHECK(std::ranges::all_of(through.begin(), through.begin() + 11, [](float x) { return x == 1.0f; }));
     CHECK(through[11] == 0.0f);
+
+    // <= the greatest int, which has none after it: every iteration below it
+    constexpr int greatest = std::numeric_limits<int>::max();
+    std::vector<float> most(6, 0.0f);
+    lookup<void(float*, int, int)>(*jit, "last")(most.data(), greatest - 5, greatest);
+    CHECK(std::ranges::all_of(most.begin(), most.begin() + 5, [](float x) { return x == 1.0f; }));
 
     std::vector<float> odd(1000, -1.0f);
     lookup<void(float*, int)>(*jit, "odd")(odd.data(), 1000);
