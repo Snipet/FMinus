@@ -1057,7 +1057,7 @@ namespace fminus::ir::detail
         Effect declaredEffect(const ast::Function& function);
         Effect effectOf(const std::string& name) const;
         std::optional<std::vector<Diagnostic>> unsafe(const std::string& callee, Effect required,
-                                                      std::vector<std::string>& looking);
+                                                      std::unordered_set<std::string>& looked);
         void checkEffects(const ast::Program& program);
 
         // ---- Parallel.cpp -------------------------------------------------------------------------------------------
