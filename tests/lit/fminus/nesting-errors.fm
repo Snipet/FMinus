@@ -1,10 +1,25 @@
-// What ends a program that nests too much: clang's limit on brackets, 256 of a kind, where the 257th opens. (Longer
-// nestings are tests/unit/NestingTest.cpp's.)
-// RUN: not fminus %s 2>&1 | FileCheck %s --implicit-check-not=error:
+// What ends a program that nests, or holds, too much: clang's limit on brackets, 256 of a kind, where the 257th opens,
+// and FMinus's 2^40 bytes for a type. (Longer nestings are tests/unit/NestingTest.cpp's.)
+// RUN: not fminus %s -D SIZE 2>&1 | FileCheck %s --check-prefix=SIZE --implicit-check-not=error:
+// RUN: not fminus %s 2>&1 | FileCheck %s --check-prefix=NEST --implicit-check-not=error:
 
+#ifdef SIZE
+module Bank
+{
+    float4 lanes[1073741824];   // 16 GiB
+};
+
+module Banks
+{
+    Bank banks[1073741824];     // 2^64 bytes
+    float level;
+};
+// SIZE: nesting-errors.fm:14:16: error: array is too large: FMinus's types hold at most 2^40 bytes, and this one has 1073741824 elements of 17179869184
+#else
 float f(float x)
 {
     return
 (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((x)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
 }
-// CHECK: nesting-errors.fm:8:257: error: bracket nesting level exceeded maximum of 256
+// NEST: nesting-errors.fm:22:257: error: bracket nesting level exceeded maximum of 256
+#endif

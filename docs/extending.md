@@ -4918,6 +4918,11 @@ bitwise ones too), casts and `?:`, an `int` or a `bool`, from 1 to 2^30. Its err
 - negative: "'buf' declared as an array with a negative size"; an overflow, recipe 27's "overflow in expression";
 - 0, a GNU extension in C: "zero size arrays are not allowed"; over 2^30: "array is too large: FMinus's arrays have at
   most 2^30 elements" (both FMinus's, as before);
+- too many bytes for its elements' size, 2^40 (`kMaxTypeBytes`): "array is too large: FMinus's types hold at most 2^40
+  bytes, and this one has 1073741824 elements of 17179869184", clang's words with FMinus's limit. `layOut` adds up a
+  module's fields as it lays them out, and reports the one that takes it past ("module 'N' is too large: ..."). So no
+  size of a program's wraps its 64 bits, however modules and arrays nest, and what a host reads in
+  `Program::Module::size` is what the code indexes;
 - `[]` without a list: "definition of variable with array type needs an explicit size or an initializer", and in a
   module "field has incomplete type 'float[]'" (C's flexible array member is not FMinus's).
 

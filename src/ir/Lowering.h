@@ -447,6 +447,11 @@ namespace fminus::ir::detail
     // the top level over it is an error (Constants.cpp, defineConstant).
     inline constexpr std::uint64_t kMaxTableBytes = std::uint64_t{1} << 20;
 
+    // The most a type holds, 1 TiB: more than the memory of any machine FMinus runs on, and far from where 64 bits of
+    // size, and a pointer's, wrap. An array past it, or a module at the field that takes it past, is an error (sized,
+    // layOut); unbounded, a module of modules of arrays of 2^30 has a size of 0, and a host that allocates it, nothing.
+    inline constexpr std::uint64_t kMaxTypeBytes = std::uint64_t{1} << 40;
+
     // A loop's branches back to `header`, but not `entry`, marked llvm.loop.mustprogress (Statements.cpp).
     void mustProgress(llvm::BasicBlock* header, const llvm::Instruction* entry);
 

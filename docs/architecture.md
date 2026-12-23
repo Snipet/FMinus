@@ -251,6 +251,8 @@ is no error a compiler can report: it ends the process. 512 KB hold a sum of 730
   program works. The stack holds a chain of 400,000 to 700,000, whose compile, longer than linear in its length (30 s at
   60,000), takes hours to reach its end.
 
+A type holds 2^40 bytes at most (`kMaxTypeBytes`, `Lowering.h`), so that no size wraps.
+
 ## Scanning: `frontend/Lexer.l`
 
 Flex generates `Lexer.yy.cpp` and `Lexer.yy.hpp` into `build-*/src/generated/frontend/`. The tokens are C's.

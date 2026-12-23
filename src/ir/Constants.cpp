@@ -181,13 +181,13 @@ namespace fminus::ir::detail
     // integer constant expression from 1 to 2^30, or, for `[]`, as many elements as its list reaches (`listed`, the
     // declaration, when it has a list; placeList, Memory.cpp). A 2-D array's rows' size, `rowSize`, is one too, which
     // C does not let `[]` leave out; its list then reaches as many rows as it starts, and its elements, rows times
-    // their size, are 2^30 at most. Clang's errors, and FMinus's where C would allow more: a size of 0 (a GNU
-    // extension), one over 2^30, a size no constant (C's variable length array). After an error the array has as many
-    // elements as its list reaches, or one without a list, so neither the list nor the array's uses report more. A
-    // row whose size is in error, or missing, is as wide as the list's widest braced row (one element without one),
-    // and the array has as many rows as written, or as its list reaches with them when that is more: the row's error
-    // is the declaration's only one, as clang's type is invalid after it, and nothing measured against a row the array
-    // does not have (a list's excess, the size a list gives) is reported.
+    // their size, are 2^30 at most, and kMaxTypeBytes. Clang's errors, and FMinus's where C would allow more: a size
+    // of 0 (a GNU extension), one over 2^30, a size no constant (C's variable length array). After an error the array
+    // has as many elements as its list reaches, or one without a list, so neither the list nor the array's uses report
+    // more. A row whose size is in error, or missing, is as wide as the list's widest braced row (one element without
+    // one), and the array has as many rows as written, or as its list reaches with them when that is more: the row's
+    // error is the declaration's only one, as clang's type is invalid after it, and nothing measured against a row the
+    // array does not have (a list's excess, the size a list gives) is reported.
     ast::Type Lowering::sized(SourceLocation location, const std::string& name, ast::Type type, const ast::Expr* size,
                               const ast::Expr* rowSize, const ast::DeclStmt* listed)
     {
@@ -249,9 +249,17 @@ namespace fminus::ir::detail
         const std::optional<std::int32_t> count = arraySize(name, *size);
         if (!count)
             return type;
-        if (static_cast<std::uint64_t>(*count) * width > static_cast<std::uint64_t>(kMost))
+        const std::uint64_t elements = static_cast<std::uint64_t>(*count) * width;
+        // An element's size, or 0 where another error is to come: a module not laid out yet, void.
+        const ast::Type element = ast::elementOf(type);
+        const bool incomplete = ast::isModule(element) && structs_.at(element.module)->isOpaque();
+        const std::uint64_t bytes = incomplete ? 0 : sizeOf(element).value_or(0);
+        if (elements > static_cast<std::uint64_t>(kMost))
             error(size->location, "array is too large: FMinus's arrays have at most 2^30 elements, and this one has "
-                                      + std::to_string(static_cast<std::uint64_t>(*count) * width));
+                                      + std::to_string(elements));
+        else if (bytes != 0 && elements > kMaxTypeBytes / bytes)
+            error(size->location, "array is too large: FMinus's types hold at most 2^40 bytes, and this one has "
+                                      + std::to_string(elements) + " elements of " + std::to_string(bytes));
         else
             type.count = *count;
         return type;

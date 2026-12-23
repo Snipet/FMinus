@@ -62,7 +62,8 @@ Where FMinus differs from C, it is on purpose:
   and `&g[i]` is an error.
 - **Arrays are C's, one or two dimensions deep**: of `float`, `double`, `int`, the float vectors, `char`, strings or modules (no arrays
   of three dimensions, of pointers or of `bool`), each size an integer constant expression from 1 to 2^30, and 2^30
-  elements in all (no variable length arrays, and no zero-length ones, GNU's), and zeroed like every variable. An
+  elements in all (no variable length arrays, and no zero-length ones, GNU's), and zeroed like every variable. A type,
+  an array or a module, holds 2^40 bytes at most: "array is too large", where clang's limit is 2^61. An
   initialiser list may be shorter than the array, never longer, and a brace around one element (a 1-D array's, or
   inside a row) is an error too (C only warns of both). A 2-D array is no parameter: C's would be a pointer to its
   first row, so a function takes a row (`float*`), or the module that holds the array. A `const` one whose list is
