@@ -139,6 +139,49 @@ TEST_CASE("a long flat program compiles on a small stack", "[library][nesting]")
              });
 }
 
+TEST_CASE("a program too long for the optimiser runs on a small stack, or does not compile", "[library][nesting]")
+{
+    // Past 65536 steps in a chain a program's code is -O0's (docs/architecture.md), which keeps each value that a later
+    // block needs in a place of its own, 40 bytes a call of `part` here, where optimised code takes none: 13,200 such
+    // calls had a frame of 516 KB, so that a call of `f` ended a process whose threads have 512 KB.
+    const auto program = [](int calls) {
+        return "float part(float* a, float x) { " + repeated(5, [](int i) {
+                   const std::string at = std::to_string(i);
+                   return "if (x > " + at + ".5f) { a[" + at + "] = x; x = x * 0.5f; } ";
+               }) + "return x + 1.25f; }\n"
+                    "float steps(float x) { " + repeated(20, [](int) { return std::string("x = x * 0.75f + 0.5f; "); })
+               + "return x; }\n"
+                 "float f(float* a, float x) {\n"
+               + repeated(calls, [](int) { return std::string("x = steps(part(a, x));\n"); })
+               + "return x; }\n"
+                 "float loop(float* a, float x, int calls) { for (int i = 0; i < calls; ++i) x = steps(part(a, x)); "
+                 "return x; }\n";
+    };
+    std::string errors;
+    float inF[6] = {};   // what each writes, and then its result
+    float inLoop[6] = {};
+    compiles(program(1500), {}, [&](Program& program) {   // 59 KB
+        auto* f = program.function<float(float*, float)>("f", errors);
+        onSmallStack([&] { inF[5] = f(inF, 9.0f); });
+        inLoop[5] = program.function<float(float*, float, int)>("loop", errors)(inLoop, 9.0f, 1500);
+    });
+    for (int i = 0; i < 6; ++i)
+        CHECK(inF[i] == inLoop[i]);
+    CHECK(inF[1] > 1.5f);   // it went through the ifs
+
+    std::unique_ptr<Program> refused;   // when the machine code is made, as `f` is first looked up
+    std::uintptr_t address = 1;
+    onSmallStack([&] {
+        refused = Program::compile(program(3000), errors);
+        address = refused ? refused->address("f", errors) : 1;
+    });
+    CHECK(address == 0);
+    CHECK(errors.find("'f' needs ") == 0);
+    CHECK(errors.find(" KB of stack: the program is not optimised, as 'f' has a chain of more than 65536 steps, each "
+                      "from the one before\n")
+          != std::string::npos);
+}
+
 TEST_CASE("a program too deep is an error on a small stack, its tree destroyed there", "[library][nesting]")
 {
     std::string errors;

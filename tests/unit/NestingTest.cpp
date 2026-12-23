@@ -5,13 +5,15 @@
 // without recursion. DeepProgramTest.cpp, in tests/library/, compiles on small stacks through the public API. What a
 // few lines of nesting could multiply without end has one too: a function's copies of its deferred statements
 // (kMaxDeferNodes, kMaxDeferLoops), and a JSON table's words. And a flat program that computes one value from the last
-// more often than LLVM's passes have stack for is left as it is there (opt/LongChains.h).
+// more often than LLVM's passes have stack for is left as it is there (opt/LongChains.h), and refused if its code would
+// then take a call's stack instead.
 #include "Compile.h"
 
 #include "fminus/Config.h"   // FMINUS_HAS_JSON
 #include "opt/LongChains.h"
 #include "opt/LoopBudget.h"
 #include "runtime/Runtime.h"
+#include "support/Aot.h"
 #include "support/DeepStack.h"
 #include "support/HostTarget.h"
 
@@ -19,6 +21,7 @@
 
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 
@@ -358,7 +361,8 @@ TEST_CASE("a function with a chain longer than LLVM's passes have stack for is l
         CHECK(machine->getOptLevel() == llvm::CodeGenOptLevel::None);
     }
     CHECK(machine->getOptLevel() == llvm::CodeGenOptLevel::Aggressive);
-    const fminus::opt::PlainCode level(llvm::Module("empty", context), *machine);
+    llvm::Module empty("empty", context);
+    const fminus::opt::PlainCode level(empty, *machine);
     CHECK(machine->getOptLevel() == llvm::CodeGenOptLevel::Aggressive);
 }
 
@@ -427,6 +431,65 @@ TEST_CASE("a loop to an end that a long chain works out is stopped by its budget
         CHECK(budget.stopped == 1);
         CHECK(budget.left == -1);
     }
+}
+
+TEST_CASE("code that would take too much stack for want of the optimiser is refused", "[nesting]")
+{
+    // At -O0 each value that a call finds alive has a place of its own in the frame, 4 bytes a statement here, 129 KB,
+    // where optimised code has one place. A function's own arrays do not count, as they take the same in any code; an
+    // inlined callee's do, as optimised code would keep them all in one place too.
+    const int statements = static_cast<int>(fminus::opt::kMostSteps) / 2 + 100;
+    const std::string values = "void next(float x);\n"
+                               "float values(float x, float n) { "
+                               + repeated(statements, "x = x * 0.75f + n; next(x);\n") + "return x; }\n";
+    const std::string chain = repeated(statements, "n = n * 3 + m;\n");
+    std::string errors;
+    const auto refusal = [&](const std::string& source, const char* function) {
+        const auto jit = compile(source, &errors);
+        INFO(errors);
+        REQUIRE(jit);
+        auto found = jit->lookup(function);
+        if (found)
+            return std::string();
+        std::string first = llvm::toString(found.takeError());
+        found = jit->lookup(function);   // and again
+        CHECK(llvm::toString(found.takeError()) == first);
+        return first;
+    };
+    const std::string why = " KB of stack: the program is not optimised, as 'values' has a chain of more than 65536 "
+                            "steps, each from the one before";
+    const std::string refused = refusal(values, "values");
+    CHECK(refused.starts_with("'values' needs 1"));
+    CHECK(refused.ends_with(why));
+    CHECK(refusal("int arrays(int n, int m) { int a[32768]; int b[4096]; a[n & 32767] = m; b[n & 4095] = n;\n" + chain
+                      + "return a[n & 32767] + b[m & 4095]; }\n",
+                  "arrays")
+          == "");
+    CHECK(refusal("int pick(int n, int m) { int a[64]; a[n & 63] = m; " + repeated(20, "n = n * 3 + m; ")
+                      + "return n + a[m & 63]; }\n"
+                        "int picks(int n, int m) { " + repeated(statements / 20, "n = pick(n, m);\n") + "return n; }\n",
+                  "picks")
+              .starts_with("'picks' needs 4"));   // 410 KB and more: 256 bytes a call
+
+    // Nor is a file written, or left empty; and what the context reports goes where it did before.
+    fminus::Diagnostics diagnostics("test.fm");
+    const auto program = fminus::frontend::parse(values, diagnostics);
+    REQUIRE(program);
+    llvm::LLVMContext context;
+    const std::unique_ptr<llvm::Module> module = fminus::ir::lower(*program, context, diagnostics, {});
+    REQUIRE(module);
+    const auto machine = llvm::cantFail(fminus::hostTargetMachine());
+    fminus::prepareModule(*module, *machine);
+    fminus::optimiseModule(*module, *machine, llvm::OptimizationLevel::O2);
+    const llvm::DiagnosticHandler* const handler = context.getDiagHandlerPtr();
+    llvm::SmallString<128> path;
+    REQUIRE_FALSE(llvm::sys::fs::createTemporaryFile("fminus-nesting", "o", path));
+    const std::string error = llvm::toString(
+        fminus::aot::emitFile(*module, *machine, std::string(path), fminus::aot::FileKind::Object));
+    CHECK(error.starts_with("'values' needs 1"));
+    CHECK(error.ends_with(why));
+    CHECK_FALSE(llvm::sys::fs::exists(path));
+    CHECK(context.getDiagHandlerPtr() == handler);
 }
 
 TEST_CASE("work on the deep stack gives its result, or its exception, in the caller's floating-point mode", "[nesting]")

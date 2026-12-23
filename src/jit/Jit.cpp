@@ -42,6 +42,7 @@ namespace fminus::jit
         std::vector<Jit::Code> linked;
         std::map<const void*, std::vector<Jit::Code>> pending;   // a JITLink link's, until it is emitted (or fails)
         Jit::Inlined inlined;                                    // by function (Jit::recordInlining)
+        std::string refused;   // why a module's code was refused (opt::TooMuchStack), for its symbols' look-ups
 
         // A symbol's name as its module has it, or nothing for one that is none of the module's: a name without the
         // prefix (an assembler's label, macOS's ltmp0), an ELF object's local label (.L) or mapping symbol ($x).
@@ -231,8 +232,13 @@ namespace fminus::jit
 
             llvm::Expected<CompileResult> operator()(llvm::Module& module) override
             {
-                const opt::PlainCode level(module, machine_);
-                return onDeepStack([&] { return TMOwningSimpleCompiler::operator()(module); });
+                const opt::PlainCode plain(module, machine_);
+                auto object = onDeepStack([&] { return TMOwningSimpleCompiler::operator()(module); });
+                if (!object)
+                    return object;
+                if (llvm::Error error = plain.error())
+                    return error;
+                return object;
             }
 
         private:
@@ -284,6 +290,14 @@ namespace fminus::jit
         jit->machine_ = std::move(*machine);
         jit->log_ = std::make_shared<CodeLog>();
         jit->log_->prefix = (*lljit)->getDataLayout().getGlobalPrefix();
+        // LLJIT hands the session a module's error, and a look-up of its symbols only that they failed. The words of
+        // ours are for the look-up; any other goes where the session's own reporter would put it.
+        (*lljit)->getExecutionSession().setErrorReporter([log = jit->log_](llvm::Error error) {
+            if (!error.isA<opt::TooMuchStack>())
+                return llvm::logAllUnhandledErrors(std::move(error), llvm::errs(), "JIT session error: ");
+            const std::lock_guard<std::mutex> lock(log->mutex);
+            log->refused = llvm::toString(std::move(error));
+        });
         llvm::orc::ObjectLayer& layer = (*lljit)->getObjLinkingLayer();
         if (auto* linking = llvm::dyn_cast<llvm::orc::ObjectLinkingLayer>(&layer))
             linking->addPlugin(std::make_shared<LinkedCode>(jit->log_));
@@ -327,7 +341,14 @@ namespace fminus::jit
     // caller for the thread.
     llvm::Expected<llvm::orc::ExecutorAddr> Jit::lookup(llvm::StringRef name)
     {
-        return jit_->lookup(name);
+        auto found = jit_->lookup(name);
+        if (found)
+            return found;
+        const std::lock_guard<std::mutex> lock(log_->mutex);
+        if (log_->refused.empty())
+            return found;
+        llvm::consumeError(found.takeError());
+        return llvm::createStringError(log_->refused);
     }
 
     std::vector<Jit::Code> Jit::code() const

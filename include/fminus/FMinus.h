@@ -47,9 +47,10 @@
 // priority. What the host gives compile() to call, Options::include, is called on the calling thread, and the program's
 // code is linked there. A program that nests past the limits (256 brackets of a kind, 256 loops, 16384 levels of an
 // expression or of else ifs: docs/language.md) does not compile, and a function that computes one value from the last
-// more than 65536 times over, however flat, compiles unoptimised. The stack is smaller in a process whose address space
-// is limited (ulimit -v, on Linux): a quarter of what is left at most. When the system has no thread to give, or under
-// 256 MB are left, the compiler runs on the caller's.
+// more than 65536 times over, however flat, compiles unoptimised: when a call of a function of that program would then
+// need more than 64 KB of its thread's stack beside its arrays, compile() or the first look-up fails, and says so. The
+// compiler's stack is smaller in a process whose address space is limited (ulimit -v, on Linux): a quarter of what is
+// left at most. When the system has no thread to give, or under 256 MB are left, the compiler runs on the caller's.
 //
 // As the call waits for a new thread, never compile, or look a function up first, where the caller holds the dynamic
 // loader's lock: in Windows' DllMain, or in the constructor of a library's static object, which runs as the library
@@ -1051,8 +1052,9 @@ namespace fminus
                 NoFunction,    // the program defines no function of the name (it may declare one: a prototype alone)
                 Unsupported,   // the function takes or returns a type call() does not pass (above)
                 LinkError,     // the function is the program's, but its code did not link (a function it calls is
-                               // declared and defined nowhere), or the code that calls it did not compile: LLVM's
-                               // words, "'g' cannot be called: Failed to materialize symbols: ..."
+                               // declared and defined nowhere) or takes too much stack (above), or the code that
+                               // calls it did not compile: LLVM's words mostly, "'g' cannot be called: Failed to
+                               // materialize symbols: ..."
                 Mismatch,      // the arguments are not the function's: their number, a type, a null instance, a pointer
                                // not aligned, an instance of another Program's module, a Callable of another Program's
                 OutOfBudget,   // it ran out of the loop budget and returned early (loopBudgetExceeded)

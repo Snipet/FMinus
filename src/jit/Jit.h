@@ -75,7 +75,8 @@ namespace fminus::jit
 
         // The address of `name` (an FMinus function's name), compiling what it needs before it returns. The optimiser
         // and the code generator run on a stack of their own (support/DeepStack.h), as a program's nesting, or the
-        // length of its functions, may ask for; the linker, and what it asks of the process, on this thread.
+        // length of its functions, may ask for; the linker, and what it asks of the process, on this thread. The error
+        // of a module refused for the stack its code would take (opt::TooMuchStack) says so in words of its own.
         llvm::Expected<llvm::orc::ExecutorAddr> lookup(llvm::StringRef name);
 
         // One function's machine code, as the JIT linked it.

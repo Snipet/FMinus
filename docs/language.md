@@ -422,11 +422,13 @@ Where FMinus differs from C, it is on purpose:
   of 16384 terms, a chain of `?:`) or of statements (a chain of `else if`s): "expression nested too deeply: more than
   16384 levels". Within them a program compiles whatever the stack of the thread that asks
   ([architecture.md](architecture.md), "How deep a program may be"). A function that computes one value from the last
-  more than 65536 times over, in however many statements or inlined calls, compiles too, but unoptimised. Two limits are
-  on what a few lines can multiply. A function's deferred statements, copied at each exit of their blocks, may come to
-  2^20 statements and expressions, and 2048 loops (a loop in a copy inside a copy counts twice, and so on): "too many
-  copies of deferred statements in 'f'". And `json_read`'s table of a module, or a JSON literal's, which has a module's
-  fields once for each place the module is, holds at most 2^20 words, some 100,000 fields.
+  more than 65536 times over, in however many statements or inlined calls, compiles too, but unoptimised, and its
+  program only while no function's code then needs more than 64 KB of stack beside its arrays: "'f' needs 516 KB of
+  stack: the program is not optimised, as 'f' has a chain of more than 65536 steps, each from the one before". Two
+  limits are on what a few lines can multiply. A function's deferred statements, copied at each exit of their blocks,
+  may come to 2^20 statements and expressions, and 2048 loops (a loop in a copy inside a copy counts twice, and so on):
+  "too many copies of deferred statements in 'f'". And `json_read`'s table of a module, or a JSON literal's, which has a
+  module's fields once for each place the module is, holds at most 2^20 words, some 100,000 fields.
 - **`main` returns a `float` or a `bool` and takes floats.** C's returns an `int` and takes `argc` and `argv`. An
   FMinus executable reads `main`'s arguments from its command line and prints its result, a float or `true` or
   `false` ([programs.md](programs.md)).

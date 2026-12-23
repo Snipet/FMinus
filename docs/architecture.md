@@ -262,6 +262,14 @@ is no error a compiler can report: it ends the process. 512 KB hold a sum of 730
   over 80,000 steps and now takes 2 s, and the 285 KB above take 17 s (all on a busy machine). FMinus's own passes that
   LLVM may not skip run on such a function too, and the loop budget's asks ScalarEvolution nothing of it, which goes
   down the chain a loop's end is worked out by.
+- **And such a program's code may not take the stack instead**, the calling thread's this time. `-O0`'s code gives each
+  value that a later block or a call finds alive, and each array of an inlined callee, a place of its own, where
+  optimised code has them share a few: 13,200 inlined calls of a function of five `if`s took a frame of 516 KB, and a
+  thread may have 512. So the code generator measures each frame of a program with such a function (`PlainCode`, by
+  LLVM's `warn-stack-size`), and one of more than 64 KB beside the function's own arrays (`opt::kMostFrame`) is an
+  error, the JIT's look-up's and `emitFile`'s: "'f' needs 516 KB of stack: the program is not optimised, as 'f' has a
+  chain of more than 65536 steps, each from the one before". (At `-O0` from the start, where nothing is inlined and
+  each local has one place, the same program's frames take under 1 KB.)
 
 Three more limits keep a few lines from multiplying into more than a machine has:
 
