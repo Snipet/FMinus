@@ -85,10 +85,14 @@ gain(in, out, n, 0.5f);                                       // one call a bloc
   longer than it should, returns early, 0, with every function of the program that called it: `loopBudgetExceeded()`
   says so, and `loopBudgetLeft()` what is left (-1 after a call that ran out; a negative budget is -1). A loop whose
   count is known as it starts is charged it there, any other one an iteration. The checks go in after the optimiser, so
-  within its budget a call computes what it would without it, bit for bit, and at the same speed
-  ([extending.md](extending.md), recipe 29, has the measurements). A call that ran out leaves the instance
-  as its optimised code had it, which need not be any point of the source: re-initialise the instance (or discard it)
-  before running the program again. Off by default; unlimited until the host sets it.
+  within its budget a call computes what it would without it, bit for bit, and at the same speed in most programs
+  ([extending.md](extending.md), recipe 29, has the measurements). An `int` that overflows wraps in such a program, so
+  that the budget counts the loops the machine runs. That costs an instruction an iteration where an index is a sum an
+  `int` holds first (`const int at = i + j; ... in[at]`) or a function is handed, or where a loop steps by what is no
+  constant (`i += hop`), tens of percent in an inner loop as light as a FIR's; `in[i + j]` and `i += 2` cost what they
+  did. A call that ran out leaves the instance as its optimised code had it, which need not be any point of the source:
+  re-initialise the instance (or discard it) before running the program again. Off by default; unlimited until the host
+  sets it.
 
   With the budget, a call that would run out of its thread's stack stops the same way, before it does: a recursion that
   never ends, or a local array larger than the stack. `loopBudgetExceeded()` is true of it too, and `stackExceeded()`
@@ -106,9 +110,10 @@ gain(in, out, n, 0.5f);                                       // one call a bloc
   program keeps (a variable's, a parameter's: a heap block, a host's buffer) is not checked, nor are an FFT's buffers
   against its plan's size. While the record holds a check, each call of the program returns early, so clear it before
   calling the program again, `init` included. Within its arrays a call computes what it would without the checks, bit
-  for bit; a check costs a compare and a branch where the optimiser cannot prove it, and a loop that updates a field
-  may then store it every iteration (the measured ones a third to two fifths slower: recipe 30). Off by default, and
-  without it the code is the same, byte for byte.
+  for bit; an `int` wraps, as with the loop budget and at the same cost, so that an index past the greatest `int` fails;
+  a check costs a compare and a branch where the optimiser cannot prove it, and a loop that updates a field may then
+  store it every iteration (the measured ones a third to two fifths slower: recipe 30). Off by default, and without it
+  the code is the same, byte for byte.
 - **Macros.** `Options::defines` defines macros before the program's first line, as C's `-D` does: each name's value,
   `"1"` for a flag as `-D DEBUG` gives it, `""` for none. A program reads them in `#if`, `#elif`, `#ifdef` and
   `#ifndef`, so a development build compiles in the instrumentation that sits in `#ifdef DEBUG` groups (a field, a

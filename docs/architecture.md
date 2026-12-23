@@ -411,8 +411,9 @@ arrives, and with `loopBudget` a third, `fminus.loop-budget`, and the budget's g
 the JIT must see when the module is added (extending.md, recipe 29); with `boundsCheck` likewise `fminus.bounds-check`
 and the record's global, `fminus_rt_bounds`, and the description of each check in the named metadata
 `fminus.bounds.sites` (recipe 30). A `Lowering` object then runs two passes over the program, the second through
-the file in source order, and checks the functions' effects after them; under `Denormals::Flush` it then marks every
-definition flushing and wraps the entry points (`flushDenormals`), which needs every call known. `Lowering` is one class
+the file in source order, and checks the functions' effects after them; with either option it then ends the loops that
+count an `int` up before it wraps (`endBeforeWraps`), and under `Denormals::Flush` it marks every definition flushing
+and wraps the entry points (`flushDenormals`), which need every call known. `Lowering` is one class
 (`Lowering.h`, internal to `src/ir/`, in `fminus::ir::detail`), but its members are defined across the directory by what
 they lower:
 
@@ -444,6 +445,7 @@ they lower:
 | `Tbaa.cpp` | C's strict aliasing, told to LLVM: FMinus's tree of six types and each access's tag (`accessTag`, `tag`), which every load and store calls |
 | `Denormals.cpp` | `Denormals::Flush`: `DenormalFolder` (`Denormals.h`, the builder's constant folder, which flushes as the mode does), every definition marked `denormal_fpenv(preservesign)`, and each entry point wrapped to set the mode and call its body through an address LLVM cannot see into (`flushDenormals`, `wrapEntry`) |
 | `Bounds.cpp` | `Options::boundsCheck`: the extent a pointer into an array carries (`Extent`, made where an array decays, `arrayExtent`, and moved by pointer arithmetic and `&p[i]`, `movedExtent`), each check of an element, a pointer formed or a `poly_load`'s lanes against it (`checkBounds`, `checkLanes`, `failBounds`: a compare, a branch, and a call of `fminus.bounds.stop` that never returns, with the check's number, its description in the module's metadata), and how the source names the array (`spelled`) |
+| `Wraps.cpp` | with the loop budget or bounds checks, where an `int` wraps: the loops that count one up by a constant found in the IR once every body is lowered (`countedLoop`: their test, their step, no other way out), those that nothing in them may keep (a loop with a constant condition, `endlessLoops_`; a call that may not come back or that a loop may wait by, `staying`, `mayWait`) given an end from which the step is still an `int` (`endBeforeWraps`; extending.md, recipe 29) |
 
 The header declares every member under the name of its file, so it doubles as the map. A new node goes in the file its
 kind belongs to, and the compiler finds the rest: `lower`'s `std::visit` in `Expressions.cpp` and the statement visit in
@@ -537,8 +539,9 @@ The rules read the FMinus type, never the IR's, because two FMinus types can sha
 `<4 x float>` on NEON, as a `float4` is). `convert(value, type, location, use)` applies C's implicit conversions and
 OpenCL C's (a scalar broadcasts to a vector), and reports clang's message for the place a value meets its type
 (`Use`: initialising, assigning, returning, passing, a condition, a logical operand, a cast). Between scalars they are
-C's: `sitofp` and `fptosi` between `int` and `float`, `zext` from `bool`, `!= 0` to `bool`. A pointer converts only
-to `bool` and to the same pointer with `const` added (`convertPointer`).
+C's: `sitofp` from `int` to `float`, `truncated` back (toward zero, and defined out of an `int`'s range and for a NaN
+too: extending.md, recipe 10), `zext` from `bool`, `!= 0` to `bool`. A pointer converts only to `bool` and to the same
+pointer with `const` added (`convertPointer`).
 
 A `Value` also says whether its expression reported an error (`failed`, which `lower` sets by counting the errors, as
 clang's "contains errors"): an operator, a subscript, `*`, `&`, `->` and a conversion given a failed value say nothing
@@ -557,13 +560,16 @@ C keeps the enumerated type, and `lowerSwitch` reads it for clang's `-Wswitch`, 
   vector when either is one. On `float`s it is `fneg`, `fadd`, `fsub`, `fmul`, `fdiv` and `frem` with no fast-math
   flags, so it is IEEE exact, as clang does with `-ffp-contract=off`. `frem` is `%`, with `fmodf`'s semantics; AArch64
   has no instruction for it, so it becomes a call to `fmodf`. On `int`s it is clang's: `add nsw`, `sub nsw`, `mul
-  nsw` (signed overflow is undefined, which lets LLVM widen a loop counter), `sdiv` and `srem`, and signed `icmp`s;
-  `&`, `|`, `^` and `~` are `and`, `or`, `xor` and an `xor` with -1, and the shifts a `shl` (no `nsw`) or an `ashr` of
-  the count's low five bits (`and 31`, OpenCL C's definition), so that no shift is poison. The bitwise operators take
-  ints only: a float, a vector or a pointer is clang's "invalid operands to binary expression".
-  With a pointer, it is pointer arithmetic (`pointerArithmetic`): `p + i` is a `getelementptr`, `p - q` LLVM's
-  `CreatePtrDiff` (the addresses' difference divided by the element's size), and comparisons are unsigned `icmp`s of
-  the addresses.
+  nsw` (signed overflow is undefined, which lets LLVM widen a loop counter; with the loop budget or bounds checks an
+  `int` wraps, and they carry no flag: `wraps_`), `sdiv` and `srem` (with selects around them for a divisor of 0 or -1,
+  so that they are defined for every operand: `divided`), and signed `icmp`s; `&`, `|`, `^` and `~` are `and`, `or`,
+  `xor` and an `xor` with -1, and the shifts a `shl` (no `nsw`) or an `ashr` of the count's low five bits (`and 31`,
+  OpenCL C's definition), so that no shift is poison. The bitwise operators take ints only: a float, a vector or a
+  pointer is clang's "invalid operands to binary expression".
+  With a pointer, it is pointer arithmetic (`pointerArithmetic`): `p + i` is a `getelementptr` (its `i`, like an
+  index, an `i64`: `widened`, which works out the `+`, `-` and `*` it is written with in 64 bits where an `int` wraps),
+  `p - q` LLVM's `CreatePtrDiff` (the addresses' difference divided by the element's size), and comparisons are unsigned
+  `icmp`s of the addresses.
 - **Calls** first try a method of the module, then the runtime's other builtins (`kRuntimeBuiltins`: `bytes_floats`,
   `bytes_pcm16`, and those that take a string literal, a parameter of their own kind, `Param::String` or
   `Param::Format`), whose arguments are lowered as their parameters say: a literal is a private constant, passed as
@@ -604,7 +610,7 @@ C keeps the enumerated type, and `lowerSwitch` reads it for clang's `-Wswitch`, 
   `cond.false` and `cond.end` for `?:`, `if.then`, `while.cond`, `for.inc`, `sw.bb`, `sw.default` and `sw.epilog`
   for a `switch`, LLVM's instruction, ... A `?:` with a vector condition is a `select` instead, lane by lane. A loop
   whose condition is not a constant expression carries clang's `llvm.loop.mustprogress` on its branches back, as C11
-  allows (recipe 19).
+  allows (recipe 19), but not with the loop budget, which has to find the loop there (recipe 29).
 - **On an error**, the lowering reports it, in clang's words, and returns `llvm::PoisonValue`. The IR stays
   well-formed, the next error is still found, and the module is thrown away at the end: `lower` returns null when
   `diagnostics.hasErrors()`.
@@ -675,10 +681,13 @@ C keeps the enumerated type, and `lowerSwitch` reads it for clang's `-Wswitch`, 
     call). A function that can call itself again, or whose locals and calls may take more than 128 KB, first checks that
     its thread's stack has room, and stops the same way when it has not (`src/opt/StackGuard.h`; one with a large frame
     becomes a check and a body, `f.stack`). Last, so it changes no decision the pipeline makes: within its budget a call
-    computes what it did, bit for bit. A function it changed carries the attribute `fminus-loop-budget` (`"counts"` or
-    `"returns"`), and the pass leaves it alone when it runs again; an executable's C main, the host there, carries
-    `fminus-loop-budget-host`, is never changed, and calls the program's `main` through a laundered address, so that
-    nothing the optimiser finds of `main` before the pass changes the code after the call.
+    computes what it did, bit for bit. What the pipeline may assume, the code generator settles as it writes the module:
+    with the option no loop is said to end, and an `int` wraps, so that the counts are the machine's (a loop that counts
+    up by a constant, and leaves by its test alone, ends before its step would, so that it keeps its count:
+    `Wraps.cpp`). A function it changed carries the attribute `fminus-loop-budget` (`"counts"` or `"returns"`), and the
+    pass leaves it alone when it runs again; an executable's C main, the host there, carries `fminus-loop-budget-host`,
+    is never changed, and calls the program's `main` through a laundered address, so that nothing the optimiser finds of
+    `main` before the pass changes the code after the call.
 
   The flags travel with the module, so the JIT, `fminus` and executables get them without a new argument. Recipe 6
   adds a pass the same way.
