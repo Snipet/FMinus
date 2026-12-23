@@ -353,7 +353,8 @@ Where FMinus differs from C, it is on purpose:
   runs its iterations at once, spread over the machine's cores, and `parallel { a = f(x); b = g(y); }` its statements,
   each a task; either has finished, every iteration or statement, where it ends. A loop counts up by one from an `int`
   it declares (`i < end` or `i <= end`; `++i`, `i++` or `i += 1`), and its bounds are computed once, before it starts,
-  where C tests a `for`'s condition before each iteration. The compiler refuses what it can see would race: an iteration
+  where C tests a `for`'s condition before each iteration; `i <= end` with the greatest `int` runs up to the one before
+  it (a sequential loop's `++i` would overflow). The compiler refuses what it can see would race: an iteration
   that assigns a variable from outside the loop (every iteration would), assigns its own loop variable, or calls a
   method that changes its module on one; two statements of a block of which one changes a variable that the other uses;
   `break` and `return` out of either, and a declaration as a block's statement. What an iteration reaches through an
