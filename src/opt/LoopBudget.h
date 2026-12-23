@@ -41,6 +41,7 @@ namespace llvm
     class LLVMContext;
     class Module;
     class StructType;
+    class TargetMachine;
 } // namespace llvm
 
 namespace fminus::opt
@@ -71,13 +72,13 @@ namespace fminus::opt
     // Counts down the budget in every function of a module that has the flag (LoopBudget.cpp says how), at every
     // level: -O0's code loops too, and ScalarEvolution counts none of its loops there (their counters are in memory),
     // so each counts a branch back at a time; and so does each loop of a function that the optimiser left alone for a
-    // chain of values too long for it (opt/LongChains.h). `optimised` is whether the level is above -O0: the code
-    // generator lays an unoptimised function's frame out in another way (opt/StackGuard.h, which sees for itself when a
-    // module has such code at a higher level).
+    // chain of values too long for it (opt/LongChains.h). `optimised` is whether the level is above -O0, and `machine`
+    // the code's: a frame is another at each (opt/StackGuard.h, which sees for itself when a module has -O0's code at a
+    // higher level).
     struct LoopBudgetPass : llvm::PassInfoMixin<LoopBudgetPass>
     {
-        explicit LoopBudgetPass(bool optimised)
-            : optimised_(optimised)
+        LoopBudgetPass(bool optimised, const llvm::TargetMachine& machine)
+            : optimised_(optimised), machine_(&machine)
         {
         }
 
@@ -90,5 +91,6 @@ namespace fminus::opt
 
     private:
         bool optimised_;
+        const llvm::TargetMachine* machine_;
     };
 } // namespace fminus::opt

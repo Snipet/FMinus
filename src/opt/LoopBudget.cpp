@@ -96,6 +96,7 @@
 #include "opt/StackGuard.h"
 #include "runtime/Runtime.h"
 
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -122,6 +123,7 @@
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
 #include <llvm/Transforms/Utils/ScalarEvolutionExpander.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -170,6 +172,35 @@ namespace fminus::opt
                     work.append(found->second.reaches.begin(), found->second.reaches.end());
             }
             return false;
+        }
+
+        // `functions`, each after those that its calls run, but for those that can call it back.
+        std::vector<llvm::Function*> calleesFirst(llvm::ArrayRef<llvm::Function*> functions,
+                                                  const llvm::DenseMap<llvm::Function*, Facts>& facts)
+        {
+            std::vector<llvm::Function*> order;
+            llvm::SmallPtrSet<llvm::Function*, 16> seen;
+            for (llvm::Function* root : functions)
+            {
+                if (!seen.insert(root).second)
+                    continue;
+                llvm::SmallVector<std::pair<llvm::Function*, std::size_t>, 16> path{{root, 0}};
+                while (!path.empty())
+                {
+                    auto& [function, next] = path.back();
+                    const auto& callees = facts.at(function).reaches;
+                    if (next == callees.size())
+                    {
+                        order.push_back(function);
+                        path.pop_back();
+                        continue;
+                    }
+                    llvm::Function* callee = callees[next++];
+                    if (facts.contains(callee) && seen.insert(callee).second)
+                        path.emplace_back(callee, 0);
+                }
+            }
+            return order;
         }
 
         // One function's changes (the top of this file).
@@ -587,18 +618,6 @@ namespace fminus::opt
             these.recursive = recursive(function, facts);
             these.mayStop = counts(these);
         }
-        // The functions that check how much stack they have left (opt/StackGuard.h), which may stop too.
-        std::vector<llvm::Function*> fresh;
-        llvm::copy_if(order, std::back_inserter(fresh), [&](llvm::Function* function) { return !facts[function].done; });
-        const StackGuard stack(
-            fresh, optimised_,
-            [&](llvm::Function& function) -> llvm::ArrayRef<llvm::Function*> { return facts.at(&function).reaches; },
-            [&](llvm::Function& function) { return facts.at(&function).recursive; });
-        for (llvm::Function* function : fresh)
-        {
-            if (stack.guards(*function))
-                facts[function].mayStop = true;
-        }
         // The functions a parallel region's threads may run: those handed to a runtime function, and every function
         // they reach.
         llvm::SmallVector<llvm::Function*, 8> work;
@@ -615,20 +634,26 @@ namespace fminus::opt
             found->second.concurrent = true;
             work.append(found->second.reaches.begin(), found->second.reaches.end());
         }
-        for (bool grew = true; grew;)
+        // Each function after those it calls: which of them may stop is known by then, and so is how much stack a call
+        // of each takes, with the pass's changes in it (opt/StackGuard.h). One that checks its stack may stop too. (Of
+        // two that call each other, each can call itself again, and counts.)
+        StackGuard stack(module, *machine_, optimised_);
+        for (llvm::Function* function : calleesFirst(order, facts))
         {
-            grew = false;
-            for (llvm::Function* function : order)
-            {
-                Facts& these = facts[function];
-                if (these.mayStop)
-                    continue;
-                these.mayStop = llvm::any_of(these.reaches, [&](llvm::Function* callee) {
-                    const auto found = facts.find(callee);
-                    return found != facts.end() && found->second.mayStop;
-                });
-                grew = grew || these.mayStop;
-            }
+            Facts& these = facts[function];
+            if (these.done)
+                continue;
+            these.mayStop = these.mayStop || llvm::any_of(these.reaches, [&](llvm::Function* callee) {
+                const auto found = facts.find(callee);
+                return found != facts.end() && found->second.mayStop;
+            });
+            if (these.mayStop)
+                Instrument(*function, these, facts, *budget).run();
+            stack.count(*function, these.reaches, these.recursive);
+            if (these.mayStop || !stack.guards(*function))
+                continue;
+            these.mayStop = true;
+            Instrument(*function, these, facts, *budget).run();   // it counts nothing, and no call in it may stop
         }
 
         // Every call of a function that may stop, wherever it is (the host's own functions' too), promises no more of
@@ -652,12 +677,9 @@ namespace fminus::opt
         for (llvm::Function* function : order)
         {
             const Facts& these = facts[function];
-            if (!these.mayStop || these.done)
-                continue;
-            Instrument(*function, these, facts, *budget).run();
+            changed = changed || (these.mayStop && !these.done);
             if (stack.guards(*function))
-                stack.add(*function, *budget);
-            changed = true;
+                stack.add(*function, these.reaches, *budget);
         }
         return changed ? llvm::PreservedAnalyses::none() : llvm::PreservedAnalyses::all();
     }

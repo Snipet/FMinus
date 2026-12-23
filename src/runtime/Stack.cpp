@@ -40,9 +40,9 @@
 namespace
 {
     // What stays free below the program's own frames: for what the functions it calls take (the runtime's, the C
-    // library's), a signal handler that runs on the stack, and what a frame spills beside its locals. Windows' file
-    // functions keep 64 KB buffers on it (FilesWindows.cpp), and its threads have 1 MB. A stack smaller than four times
-    // as much, which a host may give a thread of its own, keeps a quarter of what it is.
+    // library's), a signal handler that runs on the stack, and what a frame takes beyond the guard's count. Windows'
+    // file functions keep 64 KB buffers on it (FilesWindows.cpp), and its threads have 1 MB. A stack smaller than four
+    // times as much, which a host may give a thread of its own, keeps a quarter of what it is.
 #if defined(_WIN32)
     constexpr std::int64_t kKept = 128 * 1024;
 #else

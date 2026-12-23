@@ -5412,15 +5412,26 @@ both, so that a host that knows only the budget knows that the call was cut shor
 
 **Which functions check** (`StackGuard`, `src/opt/StackGuard.cpp`). A function's frame is estimated from its static
 allocas, after inlining, with those that are never live at once counted once, as the code generator's stack colouring
-will place them (the copies knob versioning makes of a method's local array, recipe 16, are such). At `-O0` no two share
-a place, and what it spills is counted too (`spillsOf`), since each value that is live across a call, used in another
-block or crowded out of the registers has a place of its own there: a hundred statements with a poly `sinf` make a frame
-of 10 KB on a machine with AVX2, and of 75 KB in 64 lanes (`-O1` keeps them in registers). A program with a function too
-long for the optimiser (`opt/LongChains.h`) has `-O0`'s machine code at any level, so its frames are counted so at any
-level, up to the largest it may have. What a call of it may take is its frame and the most its own calls may, down the
-call graph. A function checks when it can call itself again, since that has no bound, or when the sum is more than
-128 KB. Every other program, which is nearly every one, has no check: the IR and the machine code are what the budget
-alone makes of it.
+will place them (the copies knob versioning makes of a method's local array, recipe 16, are such), and from the vectors
+its calls take and give, which have places no two calls share when they go through memory: a result of more than four
+registers, and on Windows every argument. At `-O0` no two arrays share a place either, and what it spills is counted
+too (`spillsOf`), since each value that is live across a call, used in another block or crowded out of the registers
+has a place of its own there: a hundred statements with a poly `sinf` make a frame of 10 KB on a machine with AVX2, and
+of 75 KB in 64 lanes (`-O1` keeps them in registers). A program with a function too long for the optimiser
+(`opt/LongChains.h`) has `-O0`'s machine code at any level, so its frames are counted so at any level, up to the
+largest it may have.
+
+The budget gives an unoptimised function more such values, so a frame is counted once the pass has made its changes:
+the block of a call that may stop ends after it, so the call's result is used in another, and a loop counted a branch
+back at a time has a count and its phi. `v = g(n + 1, v) * 0.5f;` 2100 times over a `poly float` of eight lanes, in `g`
+itself, is a frame of 66 KB, of which 292 bytes are there to see before; and as a deferred statement is copied to each
+exit of its block, 730 bytes of text with seven nested `defer`s make one of 171 KB.
+
+What a call of a function may take is its frame and the most its own calls may, down the call graph, so each function
+is counted after those it calls (`calleesFirst`, `src/opt/LoopBudget.cpp`). It checks when it can call itself again,
+since that has no bound, or when the sum is more than 128 KB, and then it may stop, which those that call it must know
+as they are changed. Every other program, which is nearly every one, has no check: the IR and the machine code are what
+the budget alone makes of it.
 
 **The check** comes before anything else in the function, the budget's count too:
 
@@ -5477,12 +5488,19 @@ bytes, needs no question at all, but stops a program that has the stack and need
 And a limit handed from call to call as a hidden parameter needs no shared word, but changes the type of every function
 on the way.
 
-What still ends the host: a call made with less stack left than the program's unchecked calls and the runtime need, so a
-host's thread should have 192 KB left where it calls a program (256 KB on Windows); a frame that spills more than what
-is kept free beside what was estimated, which takes some ten thousand values live at once in one optimised function, and
-LLVM minutes to compile; a recursion on a stack that is not its thread's own, a coroutine's, of which the system knows
-nothing, or on Linux with a C library other than glibc, where nothing is stopped; and a recursion outside the program,
-in an external function it calls.
+What still ends the host: a call made with less stack left than the program's unchecked calls and the runtime need, so
+a host's thread should have 192 KB left where it calls a program (256 KB on Windows); a frame larger than its estimate
+by more than what is kept free, of which only one kind is known: some ten thousand values live at once in one optimised
+function, whose spills are not counted, and which take LLVM minutes to compile; a recursion on a stack that is not its
+thread's own, a coroutine's, of which the system knows nothing, or on Linux with a C library other than glibc, where
+nothing is stopped; and a recursion outside the program, in an external function it calls.
+
+The estimate was held to the frames LLVM makes of 600 random functions (calls whose results are used, loops, nested
+`defer`s and `switch`es, polys of 4 to 64 lanes, with and without bounds checks), some 4,000 frames: for x86-64 with
+SSE alone, with AVX2 and with AVX-512, for Windows, and for arm64 with LLVM 18's code generator, as this machine's 23
+has none. An unoptimised frame was never larger than its estimate, which is about twice the frame as a rule; an
+optimised one, or one of `-O0`'s code at a higher level, by 2 KB at the most. `StackGuardTest.cpp` keeps a small
+version of it.
 
 ### The budget, the program's own
 
@@ -5596,15 +5614,17 @@ compare-and-swap loop on x86-64).
   recursion that never ends (through itself, two functions, a method, a parallel region's threads and a region that
   starts itself) and local arrays larger than the stack stop, with every caller; what fits runs and computes what it
   does without the budget, a 2 MB recursion on a 16 MB stack too; arrays that share a place are counted once, and what
-  an unoptimised function spills is counted; a program too long for the optimiser, whose code is `-O0`'s, leaves as much
-  of a painted stack untouched when it is stopped as any other; another thread's window and a signal handler's own stack
-  stop nothing; a thread's first call, within `setLoopBudget`'s window, allocates nothing and makes no system call
-  (Linux), and in a parallel region allocates nothing; the module passes LLVM's verifier, and no function calls one that
-  uses memory it says it leaves alone; and which programs have a check. `tests/library/LoopBudgetTest.cpp` has the same
-  through `Program`, with `stackExceeded`, which the calls after a stop do not change, `DeepProgramTest.cpp` a program
-  compiled and its `init` stopped on one small stack, `CallTest.cpp` the status and the message, `ProfileTest.cpp` the
-  two ranges of a function made apart, and `tests/lit/fminus/stack-guard.fm` the IR, `--run`'s messages and an
-  executable's.
+  an unoptimised function spills is counted, with what the budget adds (the results of a function's calls of itself,
+  the counts of 7000 loops, 2187 copies of a deferred statement): each leaves of a painted stack what is to be kept
+  free, and so does a program too long for the optimiser, whose code is `-O0`'s; no frame of a dozen kinds of
+  statement, on this machine and on others whose code LLVM can make here, is larger than was counted for it; another
+  thread's window and a signal handler's own stack stop nothing; a thread's first call, within `setLoopBudget`'s
+  window, allocates nothing and makes no system call (Linux), and in a parallel region allocates nothing; the module
+  passes LLVM's verifier, and no function calls one that uses memory it says it leaves alone; and which programs have a
+  check. `tests/library/LoopBudgetTest.cpp` has the same through `Program`, with `stackExceeded`, which the calls after
+  a stop do not change, `DeepProgramTest.cpp` a program compiled and its `init` stopped on one small stack,
+  `CallTest.cpp` the status and the message, `ProfileTest.cpp` the two ranges of a function made apart, and
+  `tests/lit/fminus/stack-guard.fm` the IR, `--run`'s messages and an executable's.
 
 ### Measurements
 

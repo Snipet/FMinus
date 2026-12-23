@@ -52,13 +52,13 @@
 // compiler's stack is smaller in a process whose address space is limited (ulimit -v, on Linux): a quarter of what is
 // left at most. When the system has no thread to give, or under 256 MB are left, the compiler runs on the caller's.
 //
-// The program is another matter: each call of it runs on the stack of the thread that makes the call, an init's right
-// after compile() too (setLoopBudget, below, says how much that thread should have left).
-//
 // As the call waits for a new thread, never compile, or look a function up first, where the caller holds the dynamic
 // loader's lock: in Windows' DllMain, or in the constructor of a library's static object, which runs as the library
 // loads. A new thread may need that lock (on Windows each does, to begin), and the two would wait for ever. Compile
 // once the library has loaded, from a function the host calls.
+//
+// The program's stack is another matter: each call of the program runs on the stack of the thread that makes it, an
+// init's right after compile() too (setLoopBudget, below, says how much that thread should have left).
 //
 // A program's own threads: its parallel for loops and parallel { } blocks run on FMinus's pool, a thread for each core
 // but one, shared by every Program in the process. The first Program with a parallel region starts it when it

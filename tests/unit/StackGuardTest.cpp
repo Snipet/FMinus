@@ -2,10 +2,11 @@
 // have a size of the test's choosing: a recursion that never ends, through itself, another function, a parallel region,
 // or with a large array in each call, and a local array larger than the stack, each stop the call before the stack runs
 // out, with kStoppedByStack; what fits runs, and computes what it does without the budget; locals that share a place
-// are counted once, and what an unoptimised function spills with its locals, at -O2 too in a program too long for the
-// optimiser; a window set by another thread, and a stack that is none of the thread's, stop nothing; a call within the
-// window its host set asks the system nothing, in a parallel region too; and the module the guard leaves is a valid
-// one, whose attributes are true.
+// are counted once, and what an unoptimised function spills with its locals, for the budget's own code too, and at -O2
+// in a program too long for the optimiser; no frame is larger than was counted for it, on other machines either; a
+// window set by another thread, and a stack that is none of the thread's, stop nothing; a call within the window its
+// host set asks the system nothing, in a parallel region too; and the module the guard leaves is a valid one, whose
+// attributes are true.
 #include "Compile.h"
 #include "HeapCalls.h"
 #include "StrictMode.h"
@@ -14,8 +15,14 @@
 #include "runtime/Runtime.h"
 #include "support/HostTarget.h"
 
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DiagnosticHandler.h>
+#include <llvm/IR/DiagnosticInfo.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/InstrTypes.h>
+#include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/MC/TargetRegistry.h>
 #include <llvm/Support/ModRef.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
@@ -30,6 +37,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -59,13 +67,14 @@ namespace
                                                              llvm::OptimizationLevel::O2, llvm::OptimizationLevel::O3};
 
     std::unique_ptr<llvm::Module> lowered(std::string_view source, llvm::LLVMContext& context, bool budget = true,
-                                          unsigned lanes = 4)
+                                          unsigned lanes = 4, bool bounds = false)
     {
         fminus::Diagnostics diagnostics("test.fm");
         const auto program = fminus::frontend::parse(source, diagnostics);
         fminus::ir::Options options;
         options.loopBudget = budget;
         options.polyLanes = lanes;
+        options.boundsCheck = bounds;
         std::unique_ptr<llvm::Module> module =
             program ? fminus::ir::lower(*program, context, diagnostics, options) : nullptr;
         INFO(diagnostics.format());
@@ -74,10 +83,10 @@ namespace
     }
 
     std::unique_ptr<fminus::jit::Jit> compileAt(std::string_view source, int level, bool budget = true,
-                                                unsigned lanes = 4)
+                                                unsigned lanes = 4, bool bounds = false)
     {
         auto context = std::make_unique<llvm::LLVMContext>();
-        std::unique_ptr<llvm::Module> module = lowered(source, *context, budget, lanes);
+        std::unique_ptr<llvm::Module> module = lowered(source, *context, budget, lanes, bounds);
         auto jit = llvm::cantFail(fminus::jit::Jit::create(kLevels[static_cast<std::size_t>(level)]));
         llvm::cantFail(jit->add(std::move(module), std::move(context)));
         return jit;
@@ -164,19 +173,64 @@ namespace
         return ended;
     }
 
+#if !defined(_WIN32)
+    // call(), armed, on a stack of `bytes` (at most kMostPainted) of the test's own, which must stop it: how many bytes
+    // of the stack, from its end, were never written.
+    constexpr std::size_t kMostPainted = 1 * kMiB;
+    constexpr std::size_t kPage = 16 * kKiB;
+
+    template <typename Call>
+    std::size_t leftFree(fminus_rt_loop_budget_state& budget, std::size_t bytes, Call call)
+    {
+        constexpr unsigned char kPaint = 0xA5;
+        static const std::unique_ptr<unsigned char, void (*)(void*)> stack(
+            static_cast<unsigned char*>(std::aligned_alloc(kPage, kMostPainted)), std::free);
+        REQUIRE(stack);
+        std::fill_n(stack.get(), bytes, kPaint);
+        auto run = [&budget, &call] {
+            arm(budget);
+            call();
+        };
+        pthread_attr_t attributes;
+        REQUIRE(pthread_attr_init(&attributes) == 0);
+        REQUIRE(pthread_attr_setstack(&attributes, stack.get(), bytes) == 0);
+        pthread_t thread;
+        REQUIRE(pthread_create(
+                    &thread, &attributes,
+                    [](void* body) -> void* {
+                        (*static_cast<decltype(run)*>(body))();
+                        return nullptr;
+                    },
+                    &run)
+                == 0);
+        pthread_attr_destroy(&attributes);
+        REQUIRE(pthread_join(thread, nullptr) == 0);
+        CHECK(budget.stopped == kStoppedByStack);
+        const std::span<const unsigned char> all(stack.get(), bytes);
+        const auto used = std::ranges::find_if(all, [](unsigned char byte) { return byte != kPaint; });
+        return static_cast<std::size_t>(used - all.begin());
+    }
+#endif
+
     // A recursion no optimiser makes a loop: what it adds waits for the call. down(n) goes n calls deep; `once` tells
     // a caller that went on after a stopped call (it would add its 100) from one that returned.
     const char* const kDown = "float down(int n) { return n <= 0 ? 0 : 1 + 0.5f * down(n - 1); }\n"
                               "float once(int n) { return 100 + down(n); }\n";
 
+    std::string times(std::size_t count, std::string_view text)
+    {
+        std::string all;
+        for (std::size_t i = 0; i < count; ++i)
+            all += text;
+        return all;
+    }
+
     // A recursive function of `statements` statements over poly floats, `wide`, each with three values that live across
     // calls of the runtime's sine: at -O0 the code generator gives each a place in the frame.
-    std::string wide(int statements)
+    std::string wide(std::size_t statements)
     {
-        std::string body;
-        for (int i = 0; i < statements; ++i)
-            body += "    v = v * 0.5f + w * v - sinf(v) * (w + v);\n";
-        return "float wide(int n, float x)\n{\n    poly float v = x;\n    poly float w = x * 0.5f;\n" + body
+        return "float wide(int n, float x)\n{\n    poly float v = x;\n    poly float w = x * 0.5f;\n"
+               + times(statements, "    v = v * 0.5f + w * v - sinf(v) * (w + v);\n")
                + "    return n <= 0 ? reduce_add(v) : 1 + 0.5f * wide(n - 1, x) + 0 * reduce_add(v);\n}\n";
     }
 } // namespace
@@ -310,7 +364,8 @@ TEST_CASE("local arrays larger than the stack stop the call before it makes its 
 TEST_CASE("locals that are never live at once count once, as they share a place", "[budget][stack]")
 {
     // Two calls inlined one after the other, and a method whose bool knobs give it eight copies (opt/KnobVersioning.h),
-    // each with an array of its own: 256 KiB each, of a stack that has 512 KiB, so what ran without the guard runs.
+    // each with an array of its own: 256 KiB each, of a stack that has 512 KiB, so what ran without the guard runs. So
+    // it does with bounds checks, which leave the loops over each array for blocks they share.
     const std::string sum = "    float a[65536];\n"
                             "    for (int i = 0; i < n; ++i)\n"
                             "        a[i] = x * (float)i;\n"
@@ -333,10 +388,10 @@ TEST_CASE("locals that are never live at once count once, as they share a place"
                                  "        }\n"
                                  "    }\n"
                                  "};\n";
-    for (int level = 0; level <= 3; ++level)
+    for (const auto& [level, bounds] : {std::pair{0, false}, {1, false}, {2, false}, {3, false}, {0, true}, {2, true}})
     {
-        INFO("-O" << level);
-        auto jit = compileAt(source, level);
+        INFO("-O" << level << (bounds ? " with bounds checks" : ""));
+        auto jit = compileAt(source, level, true, 4, bounds);
         fminus_rt_loop_budget_state& budget = budgetOf(*jit);
         std::vector<float> out(256, 0.0f);
         const auto two = endOf(budget, 512 * kKiB, [&] {
@@ -374,22 +429,68 @@ TEST_CASE("the vectors of an unoptimised function count as its locals do", "[bud
 }
 
 #if !defined(_WIN32)
+TEST_CASE("what the loop budget has an unoptimised function spill counts too", "[budget][stack]")
+{
+    // The block of a call that may stop ends after it, so the call's result has a place in the frame, and so have the
+    // count and its phi of a loop counted a branch back at a time. Each frame here is 100 KiB or more, with locals of a
+    // few bytes: the last one's from 700 bytes of text, whose two calls the deferred statements copy 2187 times.
+    struct Case
+    {
+        const char* name;
+        std::string source;
+        std::vector<int> levels;
+        unsigned lanes;
+    };
+    const std::string run = "float run(int n, float x) { poly float v = x; return reduce_add(f(n, v)); }\n";
+    const std::string poly = "poly float f(int n, poly float v)\n{\n    if (n < 0) return v;\n";
+    const std::vector<Case> cases{
+        {"calls", poly + times(500, "    v = f(n + 1, v) * 0.5f;\n") + "    return v;\n}\n" + run, {0, 2}, 64},
+        {"loops",
+         "int f(int n, int m)\n{\n    if (n < 0) return m;\n" + times(7000, "    while (m > n) m = m - 3;\n")
+             + "    return f(n + 1, m) ^ 5;\n}\nfloat run(int n, float x) { return x + (float)f(n, 0); }\n",
+         {0},   // LLVM's optimiser takes minutes over them
+         4},
+        {"defers",
+         poly + times(7, "switch (n) { default: { defer { ") + times(2, "v = f(n + 1, v) * 0.5f; ")
+             + times(7, "} if (n == 7) break; if (n == 9) break; } } ") + "\n    return v;\n}\n" + run,
+         {0, 2},
+         8}};
+    for (const Case& one : cases)
+    {
+        for (const int level : one.levels)
+        {
+            auto jit = compileAt(one.source, level, true, one.lanes);
+            fminus_rt_loop_budget_state& budget = budgetOf(*jit);
+            auto* function = lookup<float(int, float)>(*jit, "run");
+            for (std::size_t bytes = kMostPainted; bytes > kMostPainted - 8 * kPage; bytes -= kPage)
+            {
+                INFO("-O" << level << " " << one.name << " on " << bytes / kKiB << " KiB");
+                CHECK(leftFree(budget, bytes, [&] { function(0, 1.0f); }) > 48 * kKiB);   // of the 64 kept free
+            }
+        }
+    }
+}
+
 TEST_CASE("a program too long for the optimiser leaves as much of the stack free when it stops",
           "[budget][stack][nesting]")
 {
-    // At -O2, `far` is left as it is for its chain of values, and so the whole program has -O0's code
-    // (opt/LongChains.h). Each of its 2500 ints that wait for the end of it has a place of its own then, some 25 KiB a
-    // call, and so has each of the 30 arrays of 1 KiB that `arrays` gets from the function inlined there, which
-    // optimised code has share one.
+    // At -O2, `far` and `loops` are left as they are for their chains of values, and so the whole program has -O0's
+    // code (opt/LongChains.h). Each of the 2500 ints that wait for the end of `far` has a place of its own then, some
+    // 25 KiB a call, and so has each of the 30 arrays of 1 KiB that `arrays` gets from the function inlined there,
+    // which optimised code has share one, each result of `calls`' 1500 calls of itself, and the count of each loop.
     std::string source = "int once(int y, int n)\n{\n    int a[256];\n    a[n & 255] = y;\n"
                          "    return (y * 3) ^ a[(y ^ n) & 255];\n}\n"
-                         "int arrays(int n, int m)\n{\n    if (n <= 0)\n        return m;\n";
-    for (int i = 0; i < 30; ++i)
-        source += "    m = once(m, n);\n";
-    source += "    return m ^ (3 * arrays(n - 1, m));\n}\n"   // no sum, which the optimiser would make a loop
-              "int far(int n, int m)\n{\n    if (n <= 0)\n        return m;\n";
-    for (unsigned i = 0; i < fminus::opt::kMostSteps / 2; ++i)   // two steps each
-        source += "    m = (m * 3) ^ n;\n";
+                         "int arrays(int n, int m)\n{\n    if (n <= 0)\n        return m;\n"
+                         + times(30, "    m = once(m, n);\n")
+                         + "    return m ^ (3 * arrays(n - 1, m));\n}\n"   // no sum, which would become a loop
+                           "poly float next(int n, poly float v)\n{\n    if (n <= 0)\n        return v;\n"
+                         + times(1500, "    v = next(n - 1, v) * 0.5f;\n")
+                         + "    return v;\n}\n"
+                           "int calls(int n, int m) { poly float v = m; return (int)reduce_add(next(n, v)); }\n";
+    const std::string chain = "(int n, int m)\n{\n    if (n <= 0)\n        return m;\n"
+                              + times(fminus::opt::kMostSteps / 2, "    m = (m * 3) ^ n;\n");   // two steps each
+    source += "int loops" + chain + times(2000, "    while (m > n) m = m - 3;\n")
+              + "    return m ^ (3 * loops(n - 1, m));\n}\nint far" + chain;
     for (int i = 0; i < 2500; ++i)
         source += "    const int k" + std::to_string(i) + " = m * 2 + n;\n    m = (m * 3) ^ n;\n";
     for (int i = 0; i < 2500; ++i)
@@ -398,46 +499,125 @@ TEST_CASE("a program too long for the optimiser leaves as much of the stack free
     auto jit = compileAt(source, 2);
     fminus_rt_loop_budget_state& budget = budgetOf(*jit);
 
-    // The calls run on a stack of the test's own, painted, which shows afterwards how far down it was used: on eight
-    // sizes, as where a recursion stops depends on where its frames fall.
-    constexpr std::size_t kMost = 640 * kKiB;
-    constexpr std::size_t kPage = 16 * kKiB;
-    constexpr unsigned char kPaint = 0xA5;
-    const std::unique_ptr<unsigned char, void (*)(void*)> stack(
-        static_cast<unsigned char*>(std::aligned_alloc(kPage, kMost)), std::free);
-    REQUIRE(stack);
-    for (const char* name : {"arrays", "far"})
+    // On eight sizes, as where a recursion stops depends on where its frames fall.
+    for (const char* name : {"arrays", "calls", "loops", "far"})
     {
-        for (std::size_t size = kMost; size > kMost - 8 * kPage; size -= kPage)
+        auto* function = lookup<int(int, int)>(*jit, name);
+        for (std::size_t bytes = 640 * kKiB; bytes > 640 * kKiB - 8 * kPage; bytes -= kPage)
         {
-            INFO(name << " on " << size / kKiB << " KiB");
-            std::fill_n(stack.get(), size, kPaint);
-            auto run = [&budget, function = lookup<int(int, int)>(*jit, name)] {
-                arm(budget);
-                function(1'000'000'000, 1);
-            };
-            pthread_attr_t attributes;
-            REQUIRE(pthread_attr_init(&attributes) == 0);
-            REQUIRE(pthread_attr_setstack(&attributes, stack.get(), size) == 0);
-            pthread_t thread;
-            REQUIRE(pthread_create(
-                        &thread, &attributes,
-                        [](void* call) -> void* {
-                            (*static_cast<decltype(run)*>(call))();
-                            return nullptr;
-                        },
-                        &run)
-                    == 0);
-            pthread_attr_destroy(&attributes);
-            REQUIRE(pthread_join(thread, nullptr) == 0);
-            CHECK(budget.stopped == kStoppedByStack);
-            const std::span<const unsigned char> bytes(stack.get(), size);
-            const auto used = std::ranges::find_if(bytes, [](unsigned char byte) { return byte != kPaint; });
-            CHECK(used - bytes.begin() > static_cast<std::ptrdiff_t>(48 * kKiB));   // of the 64 kept free
+            INFO(name << " on " << bytes / kKiB << " KiB");
+            CHECK(leftFree(budget, bytes, [&] { function(1'000'000'000, 1); }) > 48 * kKiB);
         }
     }
 }
 #endif
+
+namespace
+{
+    // The largest frame the code generator says it makes in a module (each function's "warn-stack-size" is 0).
+    class LargestFrame final : public llvm::DiagnosticHandler
+    {
+    public:
+        explicit LargestFrame(std::uint64_t& most) : most_(most) {}
+
+        bool handleDiagnostics(const llvm::DiagnosticInfo& info) override
+        {
+            if (const auto* frame = llvm::dyn_cast<llvm::DiagnosticInfoStackSize>(&info))
+                most_ = std::max(most_, frame->getStackSize());
+            return true;
+        }
+
+    private:
+        std::uint64_t& most_;
+    };
+} // namespace
+
+TEST_CASE("the code generator makes no frame larger than was counted for it, on other machines too", "[budget][stack]")
+{
+    // A statement at a time, 100 times, in a function that calls itself: what is counted for it (what its check takes
+    // from the stack pointer) and its frame. On x86-64 the code of older and newer machines, and of Windows, can be
+    // made here too, only not run: with AVX a register holds twice as much, and Windows hands vectors by reference.
+    const std::string helpers = "poly float gain(int n, poly float v) { while (n > 9) n = n / 2; return v * 0.5f; }\n"
+                                "poly float leaf(poly float v, poly float w) { return v * 0.5f + w; }\n"
+                                "int half(int n) { while (n > 9) n = n / 2; return n; }\n";
+    const std::array<const char*, 12> statements{
+        "v = gain(n, v) * 0.5f;",
+        "v = v * 0.5f + w * v - gain(n, v) * (w + v);",
+        "gain(n, v);",
+        "v = leaf(v, w) + w;",
+        "v = n > m ? gain(n, v) : gain(m, w);",
+        "m = m ^ half(m);",
+        "while (m > n) m = m - 3;",
+        "for (int i = half(n); i < half(m); ++i) v = v * w;",
+        "{ defer m = m ^ half(m); if (m == 3) return x; }",
+        "switch (m & 7) { case 1: m = 3; break; case 2: m = half(m); break; default: v = v * w; }",
+        "v = v * 0.5f + w * v - sinf(v) * (w + v);",
+        "v = (v + w) * (v - w) + (v * w + (v - w) * (w + v * (v + w * (v - w * (v + w)))));"};
+
+    struct Machine
+    {
+        const char* cpu;      // null: this one
+        const char* triple;
+    };
+    std::vector<Machine> machines{{nullptr, nullptr}};
+    if (llvm::cantFail(fminus::hostTargetMachine())->getTargetTriple().getArch() == llvm::Triple::x86_64)
+    {
+        for (const char* triple : {"x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"})
+            for (const char* cpu : {"x86-64", "haswell"})
+                machines.push_back({cpu, triple});
+    }
+    for (const Machine& one : machines)
+    {
+        for (const int level : {0, 2})
+        {
+            const llvm::CodeGenOptLevel code = fminus::codeGenLevel(kLevels[static_cast<std::size_t>(level)]);
+            std::unique_ptr<llvm::TargetMachine> machine = llvm::cantFail(fminus::hostTargetMachine(code));
+            if (one.cpu != nullptr)
+                machine.reset(machine->getTarget().createTargetMachine(llvm::Triple(one.triple), one.cpu, "", {},
+                                                                       llvm::Reloc::PIC_, std::nullopt, code, true));
+            REQUIRE(machine);
+            for (const unsigned lanes : {8U, 64U})
+            {
+                // Optimised, only the vectors that calls take and give have places of their own: the first five.
+                for (const char* statement : std::span(statements).first(level == 0 ? statements.size() : 5))
+                {
+                    INFO("-O" << level << " " << statement << " in " << lanes << " lanes, on "
+                              << (one.cpu != nullptr ? std::string(one.cpu) + " " + one.triple : "this machine"));
+                    llvm::LLVMContext context;
+                    std::unique_ptr<llvm::Module> module =
+                        lowered(helpers + "float f(int n, int m, float x)\n{\n    if (n < 0) return x;\n"
+                                          "    poly float v = x;\n    poly float w = x * 0.5f;\n"
+                                    + times(100, "    " + std::string(statement) + "\n")
+                                    + "    return reduce_add(v) + m + 0.5f * f(n - 1, m, x);\n}\n",
+                                context, true, lanes);
+                    fminus::prepareModule(*module, *machine);
+                    fminus::optimiseModule(*module, *machine, kLevels[static_cast<std::size_t>(level)]);
+
+                    std::uint64_t counted = 0;
+                    for (const llvm::Instruction& instruction : llvm::instructions(module->getFunction("f")))
+                    {
+                        if (instruction.getName() == "stack.deepest")
+                            counted = llvm::cast<llvm::ConstantInt>(instruction.getOperand(1))->getZExtValue();
+                    }
+                    std::uint64_t frame = 0;
+                    context.setDiagnosticHandler(std::make_unique<LargestFrame>(frame));
+                    for (llvm::Function& function : *module)
+                    {
+                        if (!function.isDeclaration())
+                            function.addFnAttr("warn-stack-size", "0");
+                    }
+                    llvm::legacy::PassManager passes;
+                    llvm::raw_null_ostream nowhere;
+                    REQUIRE_FALSE(machine->addPassesToEmitFile(passes, nowhere, nullptr,
+                                                               llvm::CodeGenFileType::AssemblyFile));
+                    passes.run(*module);
+                    CHECK(frame > 0);
+                    CHECK(frame <= counted + 2 * kKiB);   // an optimised one's few spills are not counted
+                }
+            }
+        }
+    }
+}
 
 TEST_CASE("a recursion in a parallel region, and through one, stops too", "[budget][stack][parallel]")
 {
@@ -690,12 +870,22 @@ TEST_CASE("a program that neither recurses nor has large locals has no check", "
     CHECK(checks(kDown));
 
     // An unoptimised function's vectors that live across a call, three a statement: 10 KiB, and 300.
-    const auto statements = [](int count) {
-        std::string body;
-        for (int i = 0; i < count; ++i)
-            body += "    v = v * 0.5f + sinf(v) * (v + 1);\n";
-        return "float vectors(float x)\n{\n    poly float v = x;\n" + body + "    return reduce_add(v);\n}\n";
+    const auto statements = [](std::size_t count) {
+        return "float vectors(float x)\n{\n    poly float v = x;\n"
+               + times(count, "    v = v * 0.5f + sinf(v) * (v + 1);\n") + "    return reduce_add(v);\n}\n";
     };
     CHECK_FALSE(checks(statements(100), 8));
     CHECK(checks(statements(400), 64));
+
+    // Nor is there one for calls that no check follows; where one does, their results count, and so whoever calls the
+    // function they are in has one too: 6 KiB, and 200 (in 16 lanes on a machine with AVX-512, and more on others).
+    const auto results = [](std::size_t count, const std::string& gain) {
+        return "poly float gain(int n, poly float v) { " + gain + "return v * 0.5f; }\n"
+               "poly float all(int n, poly float v)\n{\n" + times(count, "    v = gain(n, v) + 1;\n")
+               + "    return v;\n}\nfloat one(float x) { poly float v = x; return reduce_add(all(1, v)); }\n";
+    };
+    const std::string loop = "while (n > 9) n = n / 2; ";
+    CHECK_FALSE(checks(results(3000, ""), 16));
+    CHECK_FALSE(checks(results(100, loop), 16));
+    CHECK(checks(results(3000, loop), 16));
 }

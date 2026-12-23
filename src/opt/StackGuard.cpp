@@ -1,12 +1,14 @@
 // src/opt/StackGuard.cpp: the stack guard (StackGuard.h).
 //
 // Which functions. A function's frame is about its locals: its static allocas after the optimiser has inlined what it
-// inlines, sharing what the code generator will let them share, and at -O0 what it spills (frameOf). What a call of it
-// may use is that and the most that one of its own calls may, down the call graph. Up to kUnguarded, 128 KB, that is
-// not checked: an audio thread has 512 KB on macOS, 1 MB on Windows and 8 MB on Linux, and a program that neither
-// recurses nor keeps so much in local arrays, which is nearly every one, pays nothing. A function that may use more
-// checks, and so does each function that can call itself again, whose use has no bound. A check covers the function's
-// calls down to the next that checks for itself, so between two checks no more than kUnguarded goes unseen.
+// inlines, sharing what the code generator will let them share (localsOf); what its calls take for vectors (callsOf);
+// and at -O0 what it spills (spillsOf), which the loop budget's changes add to, so a frame is counted with them made.
+// What a call of it may use is that and the most that one of its own calls may, down the call graph. Up to kUnguarded,
+// 128 KB, that is not checked: an audio thread has 512 KB on macOS, 1 MB on Windows and 8 MB on Linux, and a program
+// that neither recurses nor keeps so much in local arrays, which is nearly every one, pays nothing. A function that
+// may use more checks, and so does each function that can call itself again, whose use has no bound. A check covers
+// the function's calls down to the next that checks for itself, so between two checks no more than kUnguarded goes
+// unseen.
 //
 // The check. Where the function starts, before anything else in it (the budget's count too):
 //
@@ -53,10 +55,13 @@
 #include "opt/LoopBudget.h"
 #include "runtime/Runtime.h"
 
+#include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
-#include <llvm/Analysis/StackLifetime.h>
+#include <llvm/Analysis/TargetTransformInfo.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -65,11 +70,13 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/MathExtras.h>
 #include <llvm/Support/ModRef.h>
+#include <llvm/Target/TargetMachine.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 
 #include <algorithm>
@@ -87,10 +94,10 @@ namespace fminus::opt
         // The largest frame a function makes before its own check.
         constexpr std::uint64_t kInPlace = 16 * 1024;
 
-        // What a frame takes beside its locals: the return address, the registers it saves and spills. A guess, for a
-        // long chain of calls whose frames hold little else; what a frame spills beyond it (up to some tens of KB,
-        // where many wide vectors are live at once) comes out of what the runtime keeps free (runtime/Stack.cpp,
-        // kKept).
+        // What a frame takes beside what is counted: the return address, the registers it saves and spills. A guess,
+        // for a long chain of calls whose frames hold little else; what an optimised frame spills beyond it (up to
+        // some tens of KB, where many wide vectors are live at once) comes out of what the runtime keeps free
+        // (runtime/Stack.cpp, kKept).
         constexpr std::uint64_t kPerFrame = 256;
 
         // Whether an unoptimised function has its values in its frame, not in registers, across `instruction`: a call,
@@ -121,17 +128,86 @@ namespace fminus::opt
             return instruction.getOpcode() == llvm::Instruction::FRem || instruction.isIntDivRem();
         }
 
+        // The bytes of one of the machine's vector registers: 16 on arm64 and on x86-64 without AVX, 32 with AVX. With
+        // AVX-512, which has 64, LLVM's cost model mostly says 32 too: a frame is then counted larger than it is.
+        std::uint64_t vectorBytes(const llvm::TargetTransformInfo& costs)
+        {
+            const llvm::TypeSize bits = costs.getRegisterBitWidth(llvm::TargetTransformInfo::RGK_FixedWidthVector);
+            return std::max<std::uint64_t>(16, bits.getFixedValue() / 8);
+        }
+
+        // What a frame has for the vectors its calls take and give, at every level: a place for each result that needs
+        // more than four registers, which the callee writes through a pointer, and on Windows for each argument, which
+        // it is handed by reference. No two calls share one. The part of the arguments that goes on the stack they do
+        // share, so there the largest counts.
+        std::uint64_t callsOf(const llvm::Function& function, const llvm::TargetTransformInfo& costs)
+        {
+            const llvm::Module& module = *function.getParent();
+            const llvm::DataLayout& layout = module.getDataLayout();
+            const bool byReference = module.getTargetTriple().isOSWindows();
+            const std::uint64_t inRegisters = 4 * vectorBytes(costs);
+            std::uint64_t bytes = 0;
+            std::uint64_t most = 128;   // of arguments, for one call: as much as goes in eight registers
+            for (const llvm::Instruction& instruction : llvm::instructions(function))
+            {
+                const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+                if (call == nullptr || llvm::isa<llvm::IntrinsicInst>(call))
+                    continue;
+                if (call->getType()->isVectorTy())
+                {
+                    const std::uint64_t size = layout.getTypeAllocSize(call->getType()).getKnownMinValue();
+                    bytes += size > inRegisters ? size : 0;
+                }
+                std::uint64_t handed = 0;
+                for (const llvm::Use& argument : call->args())
+                {
+                    const std::uint64_t size = layout.getTypeAllocSize(argument->getType()).getKnownMinValue();
+                    handed += llvm::alignTo(size, 8);
+                    if (byReference && argument->getType()->isVectorTy())
+                        bytes += llvm::alignTo(size, 16);
+                }
+                most = std::max(most, handed);
+            }
+            return bytes + most - 128;
+        }
+
+        // Whether the machine has no instruction for `instruction` and calls a function, for a vector once a lane: a
+        // remainder, and an intrinsic such as the fast math mode's sine, or floor on an x86-64 without SSE4.1.
+        bool isCalled(const llvm::Instruction& instruction, const llvm::TargetTransformInfo& costs)
+        {
+            if (instruction.getOpcode() == llvm::Instruction::FRem)
+                return true;
+            const auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
+            if (intrinsic == nullptr || !intrinsic->getType()->isFPOrFPVectorTy() || !emptiesRegisters(instruction))
+                return false;
+            const auto* vector = llvm::dyn_cast<llvm::FixedVectorType>(intrinsic->getType());
+            const llvm::IntrinsicCostAttributes call(intrinsic->getIntrinsicID(), *intrinsic);
+            return costs.getIntrinsicInstrCost(call, llvm::TargetTransformInfo::TCK_RecipThroughput)
+                   >= llvm::InstructionCost(vector != nullptr ? 4 * vector->getNumElements() : 4);
+        }
+
+        // Whether an unoptimised function keeps an address across `call`: on arm64 that of the budget's flag, or the
+        // bounds checks', which it reads after one that may stop; and on Windows that of the arguments on the stack,
+        // where those after the fourth go.
+        bool keepsAddress(const llvm::CallBase& call)
+        {
+            const auto* flag = llvm::dyn_cast_or_null<llvm::LoadInst>(call.getNextNode());
+            return call.arg_size() > 4 || (flag != nullptr && flag->isAtomic());
+        }
+
         // What an unoptimised function spills. At -O0 the code generator gives each value that is live across a call,
         // or used in another block, a place of its own in the frame, which it shares with no other, and a phi one that
         // the blocks before it write; and once a block holds more values than there are registers, nearly every one it
         // makes has a place too. A poly float's is 16 to 256 bytes, so a few hundred statements of them make a frame
         // far larger than the locals' (`v = v * 0.5f + sinf(v) * w` has three across its sine); and a scalar's, 4 or 8
         // bytes, or a whole register's 16 for a float's, come to as much in a function as long as those that are left
-        // unoptimised at every level (opt/LongChains.h). Around a vector's remainder the lanes move one at a time, in
-        // about nine times its size. (An optimised function's values share places, and few are ever spilled.)
-        std::uint64_t spillsOf(const llvm::Function& function)
+        // unoptimised at every level (opt/LongChains.h). The loop budget is what gives many values such a place: the
+        // block of each call that may stop ends after it, so its result is used in the next (`v = v * 0.5f + g(v)`),
+        // and a loop counted a branch back at a time has a count and its phi. (An optimised function's values share
+        // places, and few are ever spilled.)
+        std::uint64_t spillsOf(const llvm::Function& function, const llvm::TargetTransformInfo& costs)
         {
-            constexpr unsigned kRegisters = 12;   // x86-64 has 15 for ints and 16 for floats
+            constexpr std::uint64_t kRegisters = 12;   // x86-64 has 15 for ints and 16 for floats
             struct Place
             {
                 unsigned at;        // the instruction's number
@@ -153,23 +229,32 @@ namespace fminus::opt
             }
 
             const llvm::DataLayout& layout = function.getParent()->getDataLayout();
+            const auto sizeOf = [&](llvm::Type* type) {
+                return llvm::alignTo(layout.getTypeAllocSize(type).getKnownMinValue(), 4);
+            };
+            const std::uint64_t registerBytes = vectorBytes(costs);
             std::uint64_t bytes = 0;
-            unsigned held = 0;                               // how many values are in registers
-            std::vector<unsigned> lastUses(places.size());   // and how many each instruction is the last to use
+            for (const llvm::Argument& argument : function.args())   // used in the block after the check
+                bytes += sizeOf(argument.getType());
+            std::uint64_t held = 0;                               // how many registers have a value
+            std::vector<std::uint64_t> lastUses(places.size());   // and how many each instruction is the last to use
             for (const llvm::Instruction& instruction : llvm::instructions(function))
             {
                 const Place made = places.at(&instruction);
                 held -= lastUses[made.at];
+                const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+                if (call != nullptr && !llvm::isa<llvm::IntrinsicInst>(call) && keepsAddress(*call))
+                    bytes += 16;   // 8, and as many lost beside a vector's place
                 llvm::Type* type = instruction.getType();
                 if (instruction.use_empty() || llvm::isa<llvm::AllocaInst>(instruction))
                     continue;
-                const std::uint64_t size = llvm::alignTo(layout.getTypeAllocSize(type).getKnownMinValue(), 4);
+                const std::uint64_t size = sizeOf(type);
                 const std::uint64_t whole = type->isFloatingPointTy() ? 16 : size;
                 if (llvm::isa<llvm::PHINode>(instruction)
                     || (llvm::isa<llvm::SelectInst>(instruction) && emptiesRegisters(instruction)))
                     bytes += whole;
-                if (type->isVectorTy() && instruction.getOpcode() == llvm::Instruction::FRem)
-                    bytes += 9 * size;
+                if (isCalled(instruction, costs))
+                    bytes += type->isVectorTy() ? 9 * size : 16;   // the lanes move one at a time
                 unsigned last = made.at;
                 bool leaves = false;
                 for (const llvm::Use& use : instruction.uses())
@@ -186,26 +271,26 @@ namespace fminus::opt
                     bytes += whole;
                     continue;
                 }
-                if (held >= kRegisters)
+                const std::uint64_t registers = type->isVectorTy() ? llvm::divideCeil(size, registerBytes) : 1;
+                if (held + registers > kRegisters || 2 * registers > kRegisters)   // its operands had as many
                     bytes += size;
-                ++held;
-                ++lastUses[last];
+                held += registers;
+                lastUses[last] += registers;
             }
-            return bytes + bytes / 3;   // at the least three quarters of what the frame spills, measured on x86-64
+            return bytes;
         }
 
-        // `function`'s frame: its locals, those that are never live at once sharing a place, as the code generator's
-        // stack colouring shares them (largest first, each in the first place it does not overlap: CodeGen's
-        // StackColoring). The copies knob versioning makes of a method's local arrays are such
-        // (opt/KnobVersioning.cpp), and so are the locals of functions inlined one after another. A local with no
-        // lifetime marks lives throughout. At -O0 nothing colours the stack, so each local has a place, and what the
-        // function spills one besides.
-        std::uint64_t frameOf(const llvm::Function& function, bool optimised)
+        // What `function`'s locals take in its frame, sharing a place as the code generator's stack colouring has them
+        // share one (CodeGen's StackColoring): largest first, each in the first place that has no local alive where
+        // its lifetime starts, and none whose own starts where it is alive. The copies knob versioning makes of a
+        // method's local arrays share one so (opt/KnobVersioning.cpp), and so do the locals of functions inlined one
+        // after another; that two may both be alive in a block where the call returns early does not part them. A
+        // local with no lifetime marks lives throughout; and at -O0 nothing colours the stack, so each has a place.
+        std::uint64_t localsOf(const llvm::Function& function, bool optimised)
         {
             const llvm::DataLayout& layout = function.getParent()->getDataLayout();
-            const std::uint64_t least = kPerFrame + (optimised ? 0 : spillsOf(function));
             std::vector<std::pair<std::uint64_t, const llvm::AllocaInst*>> locals;
-            std::uint64_t all = least;
+            std::uint64_t all = 0;
             for (const llvm::Instruction& instruction : function.getEntryBlock())
             {
                 const auto* local = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
@@ -221,26 +306,99 @@ namespace fminus::opt
                 return all;   // nothing shares a place, or it makes no difference
 
             llvm::stable_sort(locals, [](const auto& a, const auto& b) { return a.first > b.first; });
-            llvm::SmallVector<const llvm::AllocaInst*, 16> allocas;
-            for (const auto& [size, local] : locals)
-                allocas.push_back(local);
-            llvm::StackLifetime lifetimes(function, allocas, llvm::StackLifetime::LivenessType::May);
-            lifetimes.run();
-            std::uint64_t frame = least;
-            llvm::SmallVector<llvm::StackLifetime::LiveRange, 16> places;
-            for (const auto& [size, local] : locals)
+            const auto count = static_cast<unsigned>(locals.size());
+            llvm::DenseMap<const llvm::Value*, unsigned> numbers;
+            for (unsigned i = 0; i < count; ++i)
+                numbers[locals[i].second] = i;
+
+            // The locals that may be alive where `block` ends, from those where each block before it does; `starts` is
+            // called with each local whose lifetime starts in it, and those alive there.
+            llvm::DenseMap<const llvm::BasicBlock*, llvm::BitVector> aliveAfter;
+            const auto through = [&](const llvm::BasicBlock& block, auto starts) {
+                llvm::BitVector alive(count);
+                for (const llvm::BasicBlock* before : llvm::predecessors(&block))
+                {
+                    if (const auto found = aliveAfter.find(before); found != aliveAfter.end())
+                        alive |= found->second;
+                }
+                for (const llvm::Instruction& instruction : block)
+                {
+                    const auto* mark = llvm::dyn_cast<llvm::LifetimeIntrinsic>(&instruction);
+                    const auto local = mark != nullptr ? numbers.find(mark->getArgOperand(0)) : numbers.end();
+                    if (local == numbers.end())
+                        continue;
+                    if (mark->getIntrinsicID() == llvm::Intrinsic::lifetime_end)
+                    {
+                        alive.reset(local->second);
+                        continue;
+                    }
+                    starts(local->second, alive);
+                    alive.set(local->second);
+                }
+                return alive;
+            };
+            const llvm::ReversePostOrderTraversal<const llvm::Function*> blocks(&function);
+            for (bool grew = true; grew;)
             {
-                const llvm::StackLifetime::LiveRange& range = lifetimes.getLiveRange(local);
-                auto* free = llvm::find_if(places, [&](const auto& place) { return !place.overlaps(range); });
+                grew = false;
+                for (const llvm::BasicBlock* block : blocks)
+                {
+                    llvm::BitVector alive = through(*block, [](unsigned, const llvm::BitVector&) {});
+                    llvm::BitVector& known = aliveAfter[block];
+                    if (alive == known)
+                        continue;
+                    known = std::move(alive);
+                    grew = true;
+                }
+            }
+            llvm::BitVector marked(count);
+            std::vector<llvm::BitVector> met(count, llvm::BitVector(count));   // those alive where each starts
+            for (const llvm::BasicBlock* block : blocks)
+            {
+                through(*block, [&](unsigned local, const llvm::BitVector& alive) {
+                    marked.set(local);
+                    met[local] |= alive;
+                });
+            }
+
+            struct Place
+            {
+                llvm::BitVector locals;
+                llvm::BitVector met;
+            };
+            std::vector<Place> places;
+            std::uint64_t bytes = 0;
+            for (unsigned i = 0; i < count; ++i)
+            {
+                const auto free = llvm::find_if(places, [&](const Place& place) {
+                    return marked.test(i) && !place.met.test(i) && !place.locals.anyCommon(met[i]);
+                });
                 if (free != places.end())
                 {
-                    free->join(range);
+                    free->locals.set(i);
+                    free->met |= met[i];
                     continue;
                 }
-                places.push_back(range);
-                frame += size;
+                bytes += locals[i].first;
+                if (!marked.test(i))
+                    continue;
+                places.push_back({llvm::BitVector(count), met[i]});
+                places.back().locals.set(i);
             }
-            return frame;
+            return bytes;
+        }
+
+        // The frame of a function that only checks, its body being one of its own (add): the arguments it hands on and
+        // the result it hands back, each in up to three places.
+        std::uint64_t frameOfCheck(const llvm::Function& function)
+        {
+            const llvm::DataLayout& layout = function.getParent()->getDataLayout();
+            std::uint64_t bytes = 0;
+            for (llvm::Type* type : function.getFunctionType()->params())
+                bytes += llvm::alignTo(layout.getTypeAllocSize(type).getKnownMinValue(), 8);
+            if (!function.getReturnType()->isVoidTy())
+                bytes += layout.getTypeAllocSize(function.getReturnType()).getKnownMinValue();
+            return kPerFrame + 3 * bytes;
         }
 
         // `function`'s body as a function of its own, `<name>.stack`, with its attributes but for those of a symbol
@@ -269,71 +427,51 @@ namespace fminus::opt
         }
     } // namespace
 
-    StackGuard::StackGuard(llvm::ArrayRef<llvm::Function*> functions, bool optimised,
-                           llvm::function_ref<llvm::ArrayRef<llvm::Function*>(llvm::Function&)> calls,
-                           llvm::function_ref<bool(llvm::Function&)> recursive)
+    StackGuard::StackGuard(const llvm::Module& module, const llvm::TargetMachine& machine, bool optimised)
+        : machine_(machine), plain_(hasPlainCode(module)), optimised_(optimised && !plain_)
     {
-        // A module with a function too long for the optimiser is given -O0's code at any level, and refused when a
-        // frame of it is larger than mostFrame (opt/LongChains.h, PlainCode).
-        const bool plain = !functions.empty() && hasPlainCode(*functions.front()->getParent());
-        for (llvm::Function* function : functions)
+    }
+
+    void StackGuard::count(const llvm::Function& function, llvm::ArrayRef<llvm::Function*> calls, bool recursive)
+    {
+        const llvm::TargetTransformInfo costs = machine_.getTargetTransformInfo(function);
+        Use use;
+        std::uint64_t values = callsOf(function, costs);
+        if (!optimised_)
         {
-            Use& use = uses_[function];
-            use.frame = frameOf(*function, optimised && !plain);
-            if (plain)
-                use.frame = std::min(use.frame, kPerFrame + mostFrame(*function));
-            use.guarded = recursive(*function);
+            // More than three quarters of what the frame has for them, measured on x86-64 (Linux's and Windows') and on
+            // arm64: alignment loses some between them.
+            values += spillsOf(function, costs);
+            values += values / 3;
         }
-        // Each function after those it calls. One still on the path when a call of it is met can call itself again, and
-        // is guarded already: its use is known.
-        for (llvm::Function* root : functions)
-        {
-            if (std::exchange(uses_[root].visited, true))
-                continue;
-            llvm::SmallVector<std::pair<llvm::Function*, std::size_t>, 16> path{{root, 0}};
-            while (!path.empty())
-            {
-                llvm::Function* function = path.back().first;
-                const llvm::ArrayRef<llvm::Function*> callees = calls(*function);
-                if (path.back().second < callees.size())
-                {
-                    llvm::Function* callee = callees[path.back().second++];
-                    const auto found = uses_.find(callee);
-                    if (found != uses_.end() && !std::exchange(found->second.visited, true))
-                        path.emplace_back(callee, 0);
-                    continue;
-                }
-                std::uint64_t below = 0;
-                for (const llvm::Function* callee : callees)
-                    below = std::max(below, unchecked(*callee));
-                Use& use = uses_[function];
-                use.below = below;
-                use.guarded = use.guarded || use.frame + below > kUnguarded;
-                path.pop_back();
-            }
-        }
+        use.frame = kPerFrame + localsOf(function, optimised_) + values;
+        // A module with a function too long for the optimiser is refused when a frame of it is larger (PlainCode).
+        if (plain_)
+            use.frame = std::min(use.frame, kPerFrame + mostFrame(function));
+        use.unchecked = use.frame + below(calls);
+        use.guarded = recursive || use.unchecked > kUnguarded;
+        if (use.guarded)
+            use.unchecked = use.frame <= kInPlace ? use.frame : frameOfCheck(function);
+        uses_[&function] = use;
     }
 
     bool StackGuard::guards(const llvm::Function& function) const
     {
-        const auto found = uses_.find(&function);
-        return found != uses_.end() && found->second.guarded;
+        return uses_.lookup(&function).guarded;
     }
 
-    std::uint64_t StackGuard::unchecked(const llvm::Function& function) const
+    std::uint64_t StackGuard::below(llvm::ArrayRef<llvm::Function*> calls) const
     {
-        const auto found = uses_.find(&function);
-        if (found == uses_.end())
-            return 0;
-        const Use& use = found->second;
-        if (!use.guarded)
-            return use.frame + use.below;
-        return use.frame <= kInPlace ? use.frame : kPerFrame;
+        std::uint64_t most = 0;
+        for (const llvm::Function* callee : calls)
+            most = std::max(most, uses_.lookup(callee).unchecked);
+        return most;
     }
 
-    void StackGuard::add(llvm::Function& function, llvm::GlobalVariable& budget) const
+    void StackGuard::add(llvm::Function& function, llvm::ArrayRef<llvm::Function*> calls,
+                         llvm::GlobalVariable& budget) const
     {
-        const Use& use = uses_.find(&function)->second;
+        const Use use = uses_.lookup(&function);
         llvm::LLVMContext& context = function.getContext();
         llvm::Type* i32 = llvm::Type::getInt32Ty(context);
         llvm::Type* i64 = llvm::Type::getInt64Ty(context);
@@ -341,7 +479,7 @@ namespace fminus::opt
         // Where the check goes, at the end of `entry`, and where the function goes on.
         llvm::BasicBlock* entry = nullptr;
         llvm::BasicBlock* entered = nullptr;
-        std::uint64_t needs = use.below;
+        std::uint64_t needs = below(calls);
         if (use.frame <= kInPlace)
         {
             entry = &function.getEntryBlock();
