@@ -1,13 +1,12 @@
 // src/opt/StackGuard.cpp: the stack guard (StackGuard.h).
 //
 // Which functions. A function's frame is about its locals: its static allocas after the optimiser has inlined what it
-// inlines, sharing what the code generator will let them share, and at -O0 its vectors that live across a call
-// (frameOf). What a call of it may use is that and the most that one of its own calls may, down the call graph. Up to
-// kUnguarded, 128 KB, that is not checked: an audio thread has 512 KB on macOS, 1 MB on Windows and 8 MB on Linux, and
-// a program that neither recurses nor keeps so much in local arrays, which is nearly every one, pays nothing. A
-// function that may use more checks, and so does each function that can call itself again, whose use has no bound. A
-// check covers the function's calls down to the next that checks for itself, so between two checks no more than
-// kUnguarded goes unseen.
+// inlines, sharing what the code generator will let them share, and at -O0 what it spills (frameOf). What a call of it
+// may use is that and the most that one of its own calls may, down the call graph. Up to kUnguarded, 128 KB, that is
+// not checked: an audio thread has 512 KB on macOS, 1 MB on Windows and 8 MB on Linux, and a program that neither
+// recurses nor keeps so much in local arrays, which is nearly every one, pays nothing. A function that may use more
+// checks, and so does each function that can call itself again, whose use has no bound. A check covers the function's
+// calls down to the next that checks for itself, so between two checks no more than kUnguarded goes unseen.
 //
 // The check. Where the function starts, before anything else in it (the budget's count too):
 //
@@ -50,6 +49,7 @@
 #include "opt/StackGuard.h"
 
 #include "opt/EarlyReturn.h"
+#include "opt/LongChains.h"
 #include "opt/LoopBudget.h"
 #include "runtime/Runtime.h"
 
@@ -63,7 +63,9 @@
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/MathExtras.h>
@@ -91,55 +93,117 @@ namespace fminus::opt
         // kKept).
         constexpr std::uint64_t kPerFrame = 256;
 
-        // The vectors an unoptimised function keeps in its frame. At -O0 the code generator gives each one that is
-        // live across a call, or used in another block, a place of its own, which it shares with no other: a poly
-        // float's are 16 to 256 bytes each, so a few hundred statements of them make a frame far larger than the
-        // locals' (`v = v * 0.5f + sinf(v) * w` has three across its sine). Every call counts, an intrinsic's that
-        // becomes an instruction too: a little more than the frame takes. A remainder is a call of fmodf for each lane,
-        // around which the lanes move one at a time, in about nine times the vector's size. A scalar's place is 8
-        // bytes, within kKept for thousands of them. An optimised function's vectors share places, and few are ever
-        // spilled.
-        std::uint64_t vectorsOf(const llvm::Function& function)
+        // Whether an unoptimised function has its values in its frame, not in registers, across `instruction`: a call,
+        // or an intrinsic's that may become one; a float's remainder, a call of fmodf; and on x86-64 a choice between
+        // two floats, vectors or bools, which the code generator branches around, and a division of ints, which wants
+        // registers of its own.
+        bool emptiesRegisters(const llvm::Instruction& instruction)
         {
-            const llvm::DataLayout& layout = function.getParent()->getDataLayout();
-            llvm::DenseMap<const llvm::Value*, unsigned> made;   // the vectors not counted, and the stretch each is of
-            unsigned stretch = 0;                                // code with no call in it, of one block
-            std::uint64_t bytes = 0;
+            if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction))
+            {
+                switch (call->getIntrinsicID())
+                {
+                case llvm::Intrinsic::fabs:
+                case llvm::Intrinsic::sqrt:
+                case llvm::Intrinsic::minnum:
+                case llvm::Intrinsic::maxnum:
+                case llvm::Intrinsic::smin:
+                case llvm::Intrinsic::smax:
+                case llvm::Intrinsic::umin:
+                case llvm::Intrinsic::umax:
+                    return false;   // an instruction, on every machine
+                default:
+                    return true;
+                }
+            }
+            if (llvm::isa<llvm::SelectInst>(instruction))
+                return !instruction.getType()->isIntOrPtrTy() || instruction.getType()->isIntegerTy(1);
+            return instruction.getOpcode() == llvm::Instruction::FRem || instruction.isIntDivRem();
+        }
+
+        // What an unoptimised function spills. At -O0 the code generator gives each value that is live across a call,
+        // or used in another block, a place of its own in the frame, which it shares with no other, and a phi one that
+        // the blocks before it write; and once a block holds more values than there are registers, nearly every one it
+        // makes has a place too. A poly float's is 16 to 256 bytes, so a few hundred statements of them make a frame
+        // far larger than the locals' (`v = v * 0.5f + sinf(v) * w` has three across its sine); and a scalar's, 4 or 8
+        // bytes, or a whole register's 16 for a float's, come to as much in a function as long as those that are left
+        // unoptimised at every level (opt/LongChains.h). Around a vector's remainder the lanes move one at a time, in
+        // about nine times its size. (An optimised function's values share places, and few are ever spilled.)
+        std::uint64_t spillsOf(const llvm::Function& function)
+        {
+            constexpr unsigned kRegisters = 12;   // x86-64 has 15 for ints and 16 for floats
+            struct Place
+            {
+                unsigned at;        // the instruction's number
+                unsigned used;      // the stretch of code, of one block and with nothing in it that empties the
+                unsigned defined;   // registers, that its operands are used in, and its value defined
+            };
+            llvm::DenseMap<const llvm::Instruction*, Place> places;
+            unsigned stretch = 0;
             for (const llvm::BasicBlock& block : function)
             {
                 ++stretch;
                 for (const llvm::Instruction& instruction : block)
                 {
-                    for (const llvm::Value* operand : instruction.operand_values())
-                    {
-                        const auto found = made.find(operand);
-                        if (found == made.end() || found->second == stretch)
-                            continue;
-                        bytes += layout.getTypeAllocSize(operand->getType()).getFixedValue();
-                        made.erase(found);
-                    }
-                    const bool vector = llvm::isa<llvm::FixedVectorType>(instruction.getType());
-                    const bool remainder = instruction.getOpcode() == llvm::Instruction::FRem;
-                    if (vector && remainder)
-                        bytes += 9 * layout.getTypeAllocSize(instruction.getType()).getFixedValue();
-                    if (remainder || llvm::isa<llvm::CallBase>(instruction))
+                    const unsigned used = stretch;
+                    if (emptiesRegisters(instruction))
                         ++stretch;
-                    if (vector)
-                        made.try_emplace(&instruction, stretch);
+                    places.try_emplace(&instruction, Place{static_cast<unsigned>(places.size()), used, stretch});
                 }
             }
-            return bytes;
+
+            const llvm::DataLayout& layout = function.getParent()->getDataLayout();
+            std::uint64_t bytes = 0;
+            unsigned held = 0;                               // how many values are in registers
+            std::vector<unsigned> lastUses(places.size());   // and how many each instruction is the last to use
+            for (const llvm::Instruction& instruction : llvm::instructions(function))
+            {
+                const Place made = places.at(&instruction);
+                held -= lastUses[made.at];
+                llvm::Type* type = instruction.getType();
+                if (instruction.use_empty() || llvm::isa<llvm::AllocaInst>(instruction))
+                    continue;
+                const std::uint64_t size = llvm::alignTo(layout.getTypeAllocSize(type).getKnownMinValue(), 4);
+                const std::uint64_t whole = type->isFloatingPointTy() ? 16 : size;
+                if (llvm::isa<llvm::PHINode>(instruction)
+                    || (llvm::isa<llvm::SelectInst>(instruction) && emptiesRegisters(instruction)))
+                    bytes += whole;
+                if (type->isVectorTy() && instruction.getOpcode() == llvm::Instruction::FRem)
+                    bytes += 9 * size;
+                unsigned last = made.at;
+                bool leaves = false;
+                for (const llvm::Use& use : instruction.uses())
+                {
+                    const auto* user = llvm::cast<llvm::Instruction>(use.getUser());
+                    if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(user))   // at the end of the block before it
+                        user = phi->getIncomingBlock(use)->getTerminator();
+                    const Place needed = places.at(user);
+                    leaves = leaves || needed.used != made.defined;
+                    last = std::max(last, needed.at);
+                }
+                if (leaves)
+                {
+                    bytes += whole;
+                    continue;
+                }
+                if (held >= kRegisters)
+                    bytes += size;
+                ++held;
+                ++lastUses[last];
+            }
+            return bytes + bytes / 3;   // at the least three quarters of what the frame spills, measured on x86-64
         }
 
         // `function`'s frame: its locals, those that are never live at once sharing a place, as the code generator's
         // stack colouring shares them (largest first, each in the first place it does not overlap: CodeGen's
         // StackColoring). The copies knob versioning makes of a method's local arrays are such
         // (opt/KnobVersioning.cpp), and so are the locals of functions inlined one after another. A local with no
-        // lifetime marks lives throughout, and at -O0 none has any. An unoptimised function's vectors besides.
+        // lifetime marks lives throughout. At -O0 nothing colours the stack, so each local has a place, and what the
+        // function spills one besides.
         std::uint64_t frameOf(const llvm::Function& function, bool optimised)
         {
             const llvm::DataLayout& layout = function.getParent()->getDataLayout();
-            const std::uint64_t least = kPerFrame + (optimised ? 0 : vectorsOf(function));
+            const std::uint64_t least = kPerFrame + (optimised ? 0 : spillsOf(function));
             std::vector<std::pair<std::uint64_t, const llvm::AllocaInst*>> locals;
             std::uint64_t all = least;
             for (const llvm::Instruction& instruction : function.getEntryBlock())
@@ -153,8 +217,8 @@ namespace fminus::opt
                 locals.emplace_back(llvm::alignTo(size->getFixedValue(), local->getAlign()), local);
                 all += locals.back().first;
             }
-            if (all <= kInPlace)
-                return all;   // small, shared or not
+            if (!optimised || all <= kInPlace)
+                return all;   // nothing shares a place, or it makes no difference
 
             llvm::stable_sort(locals, [](const auto& a, const auto& b) { return a.first > b.first; });
             llvm::SmallVector<const llvm::AllocaInst*, 16> allocas;
@@ -209,10 +273,15 @@ namespace fminus::opt
                            llvm::function_ref<llvm::ArrayRef<llvm::Function*>(llvm::Function&)> calls,
                            llvm::function_ref<bool(llvm::Function&)> recursive)
     {
+        // A module with a function too long for the optimiser is given -O0's code at any level, and refused when a
+        // frame of it is larger than mostFrame (opt/LongChains.h, PlainCode).
+        const bool plain = !functions.empty() && hasPlainCode(*functions.front()->getParent());
         for (llvm::Function* function : functions)
         {
             Use& use = uses_[function];
-            use.frame = frameOf(*function, optimised);
+            use.frame = frameOf(*function, optimised && !plain);
+            if (plain)
+                use.frame = std::min(use.frame, kPerFrame + mostFrame(*function));
             use.guarded = recursive(*function);
         }
         // Each function after those it calls. One still on the path when a call of it is met can call itself again, and

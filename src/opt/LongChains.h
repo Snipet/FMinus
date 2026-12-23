@@ -60,7 +60,11 @@ namespace fminus::opt
     // Whether `module` has a function left alone, and so is given -O0's machine code (PlainCode).
     bool hasPlainCode(const llvm::Module& module);
 
-    // The error of a module whose code would take too much stack (kMostFrame), in words.
+    // The largest frame, in bytes, that `function`'s code may have in a module that hasPlainCode(): kMostFrame and what
+    // its arrays take.
+    std::uint64_t mostFrame(const llvm::Function& function);
+
+    // The error of a module whose code would take too much stack (mostFrame), in words.
     class TooMuchStack final : public llvm::ErrorInfo<TooMuchStack, llvm::StringError>
     {
     public:

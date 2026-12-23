@@ -30,10 +30,11 @@ namespace fminus::opt
     class StackGuard
     {
     public:
-        // Works out how much stack each of `functions` may use, as the code generator will place its locals, at -O0
-        // when it is not `optimised`. `calls` gives the functions one's calls run, with repeats, and `recursive`
-        // whether one can call itself again. A function that is not among them (the host's own, or one an earlier run
-        // of the pass has changed, which checks for itself) takes nothing.
+        // Works out how much stack each of `functions`, of one module, may use, as the code generator will place its
+        // locals and spill its values: as at -O0 when it is not `optimised`, and at any level when a function of the
+        // module was too long for the optimiser (opt/LongChains.h). `calls` gives the functions one's calls run, with
+        // repeats, and `recursive` whether one can call itself again. A function that is not among them (the host's
+        // own, or one an earlier run of the pass has changed, which checks for itself) takes nothing.
         StackGuard(llvm::ArrayRef<llvm::Function*> functions, bool optimised,
                    llvm::function_ref<llvm::ArrayRef<llvm::Function*>(llvm::Function&)> calls,
                    llvm::function_ref<bool(llvm::Function&)> recursive);

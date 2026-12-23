@@ -72,7 +72,8 @@ namespace fminus::opt
     // level: -O0's code loops too, and ScalarEvolution counts none of its loops there (their counters are in memory),
     // so each counts a branch back at a time; and so does each loop of a function that the optimiser left alone for a
     // chain of values too long for it (opt/LongChains.h). `optimised` is whether the level is above -O0: the code
-    // generator lays an unoptimised function's frame out in another way (opt/StackGuard.h).
+    // generator lays an unoptimised function's frame out in another way (opt/StackGuard.h, which sees for itself when a
+    // module has such code at a higher level).
     struct LoopBudgetPass : llvm::PassInfoMixin<LoopBudgetPass>
     {
         explicit LoopBudgetPass(bool optimised)

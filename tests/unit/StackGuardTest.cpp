@@ -2,12 +2,14 @@
 // have a size of the test's choosing: a recursion that never ends, through itself, another function, a parallel region,
 // or with a large array in each call, and a local array larger than the stack, each stop the call before the stack runs
 // out, with kStoppedByStack; what fits runs, and computes what it does without the budget; locals that share a place
-// are counted once, and an unoptimised function's vectors with its locals; a window set by another thread, and a stack
-// that is none of the thread's, stop nothing; a call within the window its host set asks the system nothing, in a
-// parallel region too; and the module the guard leaves is a valid one, whose attributes are true.
+// are counted once, and what an unoptimised function spills with its locals, at -O2 too in a program too long for the
+// optimiser; a window set by another thread, and a stack that is none of the thread's, stop nothing; a call within the
+// window its host set asks the system nothing, in a parallel region too; and the module the guard leaves is a valid
+// one, whose attributes are true.
 #include "Compile.h"
 #include "HeapCalls.h"
 #include "StrictMode.h"
+#include "opt/LongChains.h"
 #include "opt/LoopBudget.h"
 #include "runtime/Runtime.h"
 #include "support/HostTarget.h"
@@ -22,8 +24,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -368,6 +372,72 @@ TEST_CASE("the vectors of an unoptimised function count as its locals do", "[bud
     CHECK(few.stopped == 0);
     CHECK(few.value == 1.875f);
 }
+
+#if !defined(_WIN32)
+TEST_CASE("a program too long for the optimiser leaves as much of the stack free when it stops",
+          "[budget][stack][nesting]")
+{
+    // At -O2, `far` is left as it is for its chain of values, and so the whole program has -O0's code
+    // (opt/LongChains.h). Each of its 2500 ints that wait for the end of it has a place of its own then, some 25 KiB a
+    // call, and so has each of the 30 arrays of 1 KiB that `arrays` gets from the function inlined there, which
+    // optimised code has share one.
+    std::string source = "int once(int y, int n)\n{\n    int a[256];\n    a[n & 255] = y;\n"
+                         "    return (y * 3) ^ a[(y ^ n) & 255];\n}\n"
+                         "int arrays(int n, int m)\n{\n    if (n <= 0)\n        return m;\n";
+    for (int i = 0; i < 30; ++i)
+        source += "    m = once(m, n);\n";
+    source += "    return m ^ (3 * arrays(n - 1, m));\n}\n"   // no sum, which the optimiser would make a loop
+              "int far(int n, int m)\n{\n    if (n <= 0)\n        return m;\n";
+    for (unsigned i = 0; i < fminus::opt::kMostSteps / 2; ++i)   // two steps each
+        source += "    m = (m * 3) ^ n;\n";
+    for (int i = 0; i < 2500; ++i)
+        source += "    const int k" + std::to_string(i) + " = m * 2 + n;\n    m = (m * 3) ^ n;\n";
+    for (int i = 0; i < 2500; ++i)
+        source += "    m = m ^ k" + std::to_string(i) + ";\n";
+    source += "    return m ^ (3 * far(n - 1, m));\n}\n";
+    auto jit = compileAt(source, 2);
+    fminus_rt_loop_budget_state& budget = budgetOf(*jit);
+
+    // The calls run on a stack of the test's own, painted, which shows afterwards how far down it was used: on eight
+    // sizes, as where a recursion stops depends on where its frames fall.
+    constexpr std::size_t kMost = 640 * kKiB;
+    constexpr std::size_t kPage = 16 * kKiB;
+    constexpr unsigned char kPaint = 0xA5;
+    const std::unique_ptr<unsigned char, void (*)(void*)> stack(
+        static_cast<unsigned char*>(std::aligned_alloc(kPage, kMost)), std::free);
+    REQUIRE(stack);
+    for (const char* name : {"arrays", "far"})
+    {
+        for (std::size_t size = kMost; size > kMost - 8 * kPage; size -= kPage)
+        {
+            INFO(name << " on " << size / kKiB << " KiB");
+            std::fill_n(stack.get(), size, kPaint);
+            auto run = [&budget, function = lookup<int(int, int)>(*jit, name)] {
+                arm(budget);
+                function(1'000'000'000, 1);
+            };
+            pthread_attr_t attributes;
+            REQUIRE(pthread_attr_init(&attributes) == 0);
+            REQUIRE(pthread_attr_setstack(&attributes, stack.get(), size) == 0);
+            pthread_t thread;
+            REQUIRE(pthread_create(
+                        &thread, &attributes,
+                        [](void* call) -> void* {
+                            (*static_cast<decltype(run)*>(call))();
+                            return nullptr;
+                        },
+                        &run)
+                    == 0);
+            pthread_attr_destroy(&attributes);
+            REQUIRE(pthread_join(thread, nullptr) == 0);
+            CHECK(budget.stopped == kStoppedByStack);
+            const std::span<const unsigned char> bytes(stack.get(), size);
+            const auto used = std::ranges::find_if(bytes, [](unsigned char byte) { return byte != kPaint; });
+            CHECK(used - bytes.begin() > static_cast<std::ptrdiff_t>(48 * kKiB));   // of the 64 kept free
+        }
+    }
+}
+#endif
 
 TEST_CASE("a recursion in a parallel region, and through one, stops too", "[budget][stack][parallel]")
 {

@@ -1,7 +1,8 @@
 // tests/library/DeepProgramTest.cpp: programs nested deeply, compiled as a host compiles them, on a thread whose stack
 // is small: 512 KB, a thread's of macOS's, which the compiler's recursion would overrun, and so end the process, on a
 // sum of 730 terms or a chain of 390 ?:. The include resolver runs on the thread that called compile(), as FMinus.h
-// says, and the JIT's linker on the one that looks a function up.
+// says, the JIT's linker on the one that looks a function up, and the program's own calls on the stack of the thread
+// that makes them.
 #include "fminus/FMinus.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -180,6 +181,74 @@ TEST_CASE("a program too long for the optimiser runs on a small stack, or does n
     CHECK(errors.find(" KB of stack: the program is not optimised, as 'f' has a chain of more than 65536 steps, each "
                       "from the one before\n")
           != std::string::npos);
+
+    // With the loop budget compile() makes the machine code, and has the same words, though the code is that of a
+    // function apart from its check then, f.stack.
+    Program::Options budget;
+    budget.loopBudget = true;
+    onSmallStack([&] { refused = Program::compile(program(3000), errors, budget); });
+    CHECK(refused == nullptr);
+    CHECK(errors.find("'f' needs ") == 0);
+}
+
+TEST_CASE("a program's calls have the stack of the thread that makes them, not the compiler's",
+          "[library][nesting][budget][stack]")
+{
+    // A host that compiles a program and then calls its init, all on a thread with a small stack: the compiler works on
+    // a stack of its own, and a recursion in init that never ends is stopped (Options::loopBudget) at the end of the
+    // thread's 512 KB. Twice, as the second compile finds the thread as the first init left it.
+    const std::string source = "module Tree\n"
+                               "{\n"
+                               "    float sum;\n"
+                               "    float down(int n) { return n == 0 ? 0 : 1 + 0.5f * this->down(n - 1); }\n"
+                               "    void init(int depth) { sum = this->down(depth); }\n"
+                               "};\n"
+                               "int f(int x) { return x"
+                               + repeated(3000, [](int i) { return " + (x ^ " + std::to_string(i) + ")"; }) + "; }";
+    struct Ended
+    {
+        bool compiled = false;
+        bool exceeded = false;
+        bool outOfStack = false;
+        float sum = -1.0f;
+    };
+    for (const int optimisation : {0, 2})
+    {
+        CAPTURE(optimisation);
+        Program::Options options;
+        options.optimisation = optimisation;
+        options.loopBudget = true;
+        std::string errors;
+        Ended endless[2];
+        Ended shallow[2];
+        onSmallStack([&] {
+            for (int turn = 0; turn < 2; ++turn)
+            {
+                const auto program = Program::compile(source, errors, options);
+                auto* init = program ? program->function<void(void*, int)>("Tree::init", errors) : nullptr;
+                if (init == nullptr)
+                    return;
+                const auto run = [&](int depth) {
+                    float sum = 0.0f;   // the module, whose one field it is
+                    program->setLoopBudget(1'000'000'000'000);
+                    init(&sum, depth);
+                    return Ended{true, program->loopBudgetExceeded(), program->stackExceeded(), sum};
+                };
+                endless[turn] = run(-1);
+                shallow[turn] = run(500);
+            }
+        });
+        INFO(errors);
+        for (int turn = 0; turn < 2; ++turn)
+        {
+            CAPTURE(turn);
+            REQUIRE(endless[turn].compiled);
+            CHECK(endless[turn].exceeded);
+            CHECK(endless[turn].outOfStack);
+            CHECK_FALSE(shallow[turn].exceeded);
+            CHECK(shallow[turn].sum == 2.0f);
+        }
+    }
 }
 
 TEST_CASE("a program too deep is an error on a small stack, its tree destroyed there", "[library][nesting]")
