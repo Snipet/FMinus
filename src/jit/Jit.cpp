@@ -1,6 +1,7 @@
 // src/jit/Jit.cpp
 #include "jit/Jit.h"
 
+#include "opt/StackGuard.h"
 #include "support/HostTarget.h"
 #include "support/JitRuntime.h"
 
@@ -293,15 +294,33 @@ namespace fminus::jit
         return jit_->lookup(name);
     }
 
+    namespace
+    {
+        // The function whose code `name` is: a body the stack guard made apart is its function's (opt/StackGuard.h).
+        std::string ownerOf(llvm::StringRef name)
+        {
+            name.consume_back(opt::kStackBodySuffix);
+            return name.str();
+        }
+    } // namespace
+
     std::vector<Jit::Code> Jit::code() const
     {
         std::vector<Code> code;
         {
             const std::lock_guard<std::mutex> lock(log_->mutex);
             code = log_->linked;
+            std::set<std::string> apart;   // the functions whose body is code of its own, "f.stack" (ownerOf)
+            for (const Code& function : code)
+            {
+                if (const std::string owner = ownerOf(function.name); owner != function.name)
+                    apart.insert(owner);
+            }
             for (Code& function : code)
             {
-                if (const auto found = log_->inlined.find(function.name); found != log_->inlined.end())
+                if (apart.contains(function.name))
+                    continue;   // it checks and calls its body, and what was inlined is there
+                if (const auto found = log_->inlined.find(ownerOf(function.name)); found != log_->inlined.end())
                     function.inlined = found->second;
             }
         }
@@ -318,15 +337,18 @@ namespace fminus::jit
         {
             if (function.isDeclaration())
                 continue;
-            auto& callees = calls[function.getName().str()];
+            const std::string owner = ownerOf(function.getName());
+            auto& callees = calls[owner];
             for (const llvm::BasicBlock& block : function)
             {
                 for (const llvm::Instruction& instruction : block)
                 {
                     const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
                     const llvm::Function* callee = call != nullptr ? call->getCalledFunction() : nullptr;
-                    if (callee != nullptr && callee != &function && !callee->isDeclaration())
-                        ++callees[callee->getName().str()];
+                    if (callee == nullptr || callee->isDeclaration())
+                        continue;
+                    if (std::string called = ownerOf(callee->getName()); called != owner)
+                        ++callees[std::move(called)];
                 }
             }
         }

@@ -19,6 +19,34 @@ typedef float fminus_rt_float4 __attribute__((vector_size(16)));
 // context holds.
 typedef void (*fminus_rt_task)(void* context, std::int32_t begin, std::int32_t end);
 
+namespace fminus::runtime
+{
+    // What a program compiled with the loop budget says of a call it stopped, and what it knows of its thread's stack
+    // (fminus_rt_loop_budget_state, below).
+    inline constexpr std::int32_t kStoppedByBudget = 1;   // the budget ran out
+    inline constexpr std::int32_t kStoppedByStack = 2;    // the thread's stack was about to
+    inline constexpr std::int64_t kStackWindow = 128 * 1024;
+    inline constexpr std::int64_t kNoStackWindow = INT64_MIN;   // no address is near it, counting round or not
+
+    // What a host sets `stack` to before a call on this thread, `frame` its own frame's address. On Linux, where the
+    // first fminus_rt_stack_left of a thread does what an audio thread should not, the window just below the frame,
+    // which assumes that the host has left the call that much (and a few KB above it, for a call its caller makes).
+    // Elsewhere none: the program asks, which costs next to nothing there, and assumes nothing.
+    inline std::int64_t stackWindowBelow([[maybe_unused]] const void* frame) noexcept
+    {
+#if defined(__linux__)
+        return static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(frame)) + 4 * 1024 - kStackWindow;
+#else
+        return kNoStackWindow;
+#endif
+    }
+
+    // A thread of the parallel pool's, as it starts (Parallel.cpp), off the audio thread. On Linux it asks the system
+    // where its stack ends now, not in a region whose caller waits for it, and its fminus_rt_stack_left then leaves
+    // `window` as it is: the caller's, which would otherwise have to ask itself. Elsewhere nothing.
+    void prepareStackOfPoolThread() noexcept;
+} // namespace fminus::runtime
+
 // A program's loop budget, fminus_rt_loop_budget, which a program compiled with it defines (ir::Options::loopBudget,
 // opt/LoopBudget.h) and its code counts down: one at each branch back to the start of a loop, and one at each call of a
 // function that can call itself again. When `left` would go below zero, the function that took it there writes -1 to
@@ -27,10 +55,17 @@ typedef void (*fminus_rt_task)(void* context, std::int32_t begin, std::int32_t e
 // holding less, and -1 stops a call at its first check) and clears `stopped` before a call, and reads them after it,
 // with relaxed atomics (Program::setLoopBudget, include/fminus/FMinus.h; an executable's C main, support/Aot.h). Every
 // access the program makes is a relaxed atomic too, so a parallel region's threads may share it.
+//
+// The same program is stopped before it runs out of its thread's stack (opt/StackGuard.h), in the same way, with
+// another value in `stopped`. `stack` is what it knows of that stack: the lowest address of a window, kStackWindow
+// bytes of a stack that has them, so that a function whose frames fall in it need not ask (fminus_rt_stack_left). It
+// starts as kNoStackWindow; a host may leave it alone, or set it before a call (stackWindowBelow).
 struct fminus_rt_loop_budget_state
 {
-    std::int64_t left;      // what the program may still take: -1 once it has run out, never less
-    std::int32_t stopped;   // nonzero once a call has run out and returned early
+    std::int64_t left;      // what the program may still take: -1 once a call has been stopped, never less
+    std::int32_t stopped;   // nonzero once a call has been stopped and returned early: kStoppedByBudget or
+                            // kStoppedByStack
+    std::int64_t stack = fminus::runtime::kNoStackWindow;   // the window's lowest address, or none
 };
 
 // A program's record of a failed bounds check, fminus_rt_bounds, which a program compiled with the checks defines
@@ -77,11 +112,23 @@ extern "C"
     // stderr that main returned early, before the executable exits with 3.
     void fminus_rt_main_loop_budget(std::int32_t argc, char** argv, std::int64_t budget) noexcept;
 
+    // The same executable, when main was about to run out of stack: tells stderr that main returned early, before the
+    // executable exits with 3.
+    void fminus_rt_main_stack(std::int32_t argc, char** argv) noexcept;
+
     // An executable compiled with bounds checks (fminus --emit exe --bounds-check), when main failed one: tells stderr
     // where, `before`, the index and `after` (opt::boundsMessage's parts), and that main returned early, before the
     // executable exits with 4.
     void fminus_rt_main_bounds(std::int32_t argc, char** argv, const char* before, std::int64_t index,
                                const char* after) noexcept;
+
+    // The stack guard (Stack.cpp; opt/StackGuard.h). fminus_rt_stack_left: whether the calling thread's stack reaches
+    // down to `deepest`, an address the program's frames are about to use, with room to spare below it for what they
+    // call: 1 if it does, or if the system does not say, and then `window` (fminus_rt_loop_budget_state::stack) is one
+    // about that address (but a thread of the pool's on Linux leaves it: prepareStackOfPoolThread, above); 0 if it does
+    // not. No lock, no allocation and no system call on macOS and Windows; on Linux each thread's first call makes all
+    // three (Stack.cpp).
+    std::int32_t fminus_rt_stack_left(std::int64_t* window, std::int64_t deepest) noexcept;
 
     // The heap, for FMinus's malloc, calloc and free: count * size bytes (malloc: 1 * size), aligned to 64 bytes (a
     // cache line, and the alignment of the widest vector, AVX-512's) and zeroed, as every variable FMinus declares

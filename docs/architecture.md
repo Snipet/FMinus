@@ -69,7 +69,8 @@ src/                    the fminus library: every .cpp is a source, every gramma
   opt/                  FMinus's own LLVM passes: KnobVersioning (a method's copies for its knobs' values),
                         ZeroInitElision (a local's zeroing, removed where nothing reads it), MathKernels (the
                         math builtins' kernels, inline), BoundsCheck (a failed bounds check made a return) and
-                        LoopBudget (runaway-loop protection), with EarlyReturn, what the last two share
+                        LoopBudget (runaway-loop protection), with StackGuard, which stops a call before its stack
+                        runs out, and EarlyReturn, what the last two passes share
   web/                  the web library (FMINUS_WEB; docs/web.md): its own library, libfminus_web.a, with no LLVM in
                         it: the C functions the http_ builtins call (Web.h, WebSymbols.def), one I/O thread on
                         libcurl's multi interface, the host's policy (Policy.cpp: the patterns, the URL rules, the
@@ -671,11 +672,13 @@ C keeps the enumerated type, and `lowerSwitch` reads it for clang's `-Wswitch`, 
     any other cycle (`CycleInfo`'s, irreducible ones too) one at each branch back; when the count goes below zero the
     function writes -1 to it, sets the flag and returns, and each function that called it returns after the call (a
     function a parallel region's threads run writes its count back with an atomic min, so it never goes up during a
-    call). Last, so it changes no decision the pipeline makes: within its budget a call computes what it did, bit for
-    bit. A function it changed carries the attribute `fminus-loop-budget` (`"counts"` or `"returns"`), and the pass
-    leaves it alone when it runs again; an executable's C main, the host there, carries `fminus-loop-budget-host`, is
-    never changed, and calls the program's `main` through a laundered address, so that nothing the optimiser finds of
-    `main` before the pass changes the code after the call.
+    call). A function that can call itself again, or whose locals and calls may take more than 128 KB, first checks that
+    its thread's stack has room, and stops the same way when it has not (`src/opt/StackGuard.h`; one with a large frame
+    becomes a check and a body, `f.stack`). Last, so it changes no decision the pipeline makes: within its budget a call
+    computes what it did, bit for bit. A function it changed carries the attribute `fminus-loop-budget` (`"counts"` or
+    `"returns"`), and the pass leaves it alone when it runs again; an executable's C main, the host there, carries
+    `fminus-loop-budget-host`, is never changed, and calls the program's `main` through a laundered address, so that
+    nothing the optimiser finds of `main` before the pass changes the code after the call.
 
   The flags travel with the module, so the JIT, `fminus` and executables get them without a new argument. Recipe 6
   adds a pass the same way.
@@ -764,7 +767,8 @@ installed ([building.md](building.md), "Installing").
   the result through `fminus_rt_main_result` (or `fminus_rt_main_bool_result`, as `true` or `false`); a program with a
   parallel region gets the runtime's pool around the call (`fminus_rt_parallel_start`, `_stop`). With a loop budget
   (`fminus --emit exe --loop-budget n`, for a module compiled with it) the C main is the host: it sets the program's
-  budget before the call and, when main runs out of it, says so (`fminus_rt_main_loop_budget`) and exits with 3. With
+  budget before the call and, when main runs out of it, says so (`fminus_rt_main_loop_budget`, or `fminus_rt_main_stack`
+  when it was the stack that ran out) and exits with 3. With
   bounds checks (a module compiled with them, its flag) it reads the program's record after the call and, when main
   failed a check, says where (`fminus_rt_main_bounds`, from two tables of the checks' messages) and exits with 4. It
   runs before `prepareModule` and `optimiseModule`, so the entry is optimised with the rest. [programs.md](programs.md)
@@ -781,7 +785,9 @@ generated code calls. It contains no LLVM, and it holds the FFT: PFFFT's objects
 
 - `Runtime.h` declares the functions as `extern "C"`: a placeholder ABI version, the command line and result of an
   executable (`fminus_rt_main_args`, `fminus_rt_main_result`, `fminus_rt_main_loop_budget` for one that ran past its
-  loop budget, and `fminus_rt_main_bounds` for one that failed a bounds check), and the heap that `malloc`, `calloc` and
+  loop budget, `fminus_rt_main_stack` for one that would have run out of stack, and `fminus_rt_main_bounds` for one that
+  failed a bounds check), where the calling thread's stack ends (`fminus_rt_stack_left`, `Stack.cpp`, for the stack
+  guard), and the heap that `malloc`, `calloc` and
   `free` call (`fminus_rt_malloc`, `fminus_rt_calloc`, `fminus_rt_free`: 64-byte aligned, zeroed, on C's
   `aligned_alloc`, or on Windows, which has none, `_aligned_malloc`), the FFT behind the `fft_*` builtins
   (`fminus_rt_fft_create`, ..., `Fft.cpp`: a plan holds PFFFT's setup and buffers of its own, so a transform never
@@ -833,11 +839,11 @@ generated code calls. It contains no LLVM, and it holds the FFT: PFFFT's objects
   `FMINUS_XML`.
 - `RuntimeSymbols.def` lists them, one `FMINUS_RUNTIME_SYMBOL(name)` each.
 - It also declares `fminus_rt_loop_budget_state`, the layout of a program's loop budget, `{ int64_t left; int32_t
-  stopped; }`: not the runtime's, but the global a program compiled with the budget defines, `fminus_rt_loop_budget`,
-  which its host reads and writes (`left` -1 or more, which keeps the program's counts from wrapping; extending.md,
-  recipe 29); and `fminus_rt_bounds_state`, `{ int32_t site; int32_t reserved; int64_t index; }`, the record of a
-  failed bounds check that a program compiled with the checks defines, `fminus_rt_bounds`, which its host reads and
-  clears (recipe 30).
+  stopped; int64_t stack; }`: not the runtime's, but the global a program compiled with the budget defines,
+  `fminus_rt_loop_budget`, which its host reads and writes (`left` -1 or more, which keeps the program's counts from
+  wrapping; `stack`, what is known of the thread's stack, it may leave alone; extending.md, recipe 29); and
+  `fminus_rt_bounds_state`, `{ int32_t site; int32_t reserved; int64_t index; }`, the record of a failed bounds check
+  that a program compiled with the checks defines, `fminus_rt_bounds`, which its host reads and clears (recipe 30).
 - `support/JitRuntime.cpp` expands that list into absolute symbols in a JIT (`defineRuntimeSymbols`).
 - An executable gets the same functions by linking the archive.
 - **The web library is not the runtime**: `fminus_web` (`src/web/`, only with `FMINUS_WEB`; [web.md](web.md)) is a

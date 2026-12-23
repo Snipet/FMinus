@@ -13,9 +13,12 @@
 // counts is the optimised code's loops: a vectorised loop's branches back, one for each vector of samples, and its
 // remainder's; nothing for a loop the optimiser unrolled or removed.
 //
-// The budget is the symbol fminus_rt_loop_budget, a { i64 left; i32 stopped } (runtime/Runtime.h), which the module
-// defines (ir::lower, loopBudgetGlobal below), unlimited until the host sets it: in the JIT, each program's own. A
-// function that counts reads `left` once where it starts and keeps it in a register, writes it back before each call
+// A recursion that never ends would run out of stack long before any budget, and a function whose local arrays are
+// larger than the stack as it starts: the pass stops those calls before they do, in the same way (opt/StackGuard.h).
+//
+// The budget is the symbol fminus_rt_loop_budget, a { i64 left; i32 stopped; i64 stack } (runtime/Runtime.h), which the
+// module defines (ir::lower, loopBudgetGlobal below), unlimited until the host sets it: in the JIT, each program's own.
+// A function that counts reads `left` once where it starts and keeps it in a register, writes it back before each call
 // that counts too and before it returns, and reads it again after such a call. When it runs out it writes -1 to
 // `left`, sets `stopped` and returns zero, null or nothing, and each function that called it, seeing `stopped` after
 // the call, returns at once too: no caller goes on with a value that was never computed. What the program leaves in
@@ -32,7 +35,9 @@
 namespace llvm
 {
     class GlobalVariable;
+    class LLVMContext;
     class Module;
+    class StructType;
 } // namespace llvm
 
 namespace fminus::opt
@@ -52,21 +57,33 @@ namespace fminus::opt
     // flag (an executable's C main, support/Aot.h). A call of it is no call of the program's.
     inline constexpr const char* kLoopBudgetHostAttribute = "fminus-loop-budget-host";
 
-    // The budget in `module`: a global of the type { i64, i32 } (a host that writes `left` writes -1 or more), defined
-    // there with an unlimited budget
-    // ({ INT64_MAX, 0 }), and made if it is not there yet.
+    // The budget's type, runtime/Runtime.h's fminus_rt_loop_budget_state: { int64_t left; int32_t stopped; int64_t
+    // stack; }.
+    llvm::StructType* loopBudgetType(llvm::LLVMContext& context);
+
+    // The budget in `module`: a global of that type (a host that writes `left` writes -1 or more), defined there with
+    // an unlimited budget and no window ({ INT64_MAX, 0, INT64_MIN }), and made if it is not there yet.
     llvm::GlobalVariable* loopBudgetGlobal(llvm::Module& module);
 
     // Counts down the budget in every function of a module that has the flag (LoopBudget.cpp says how), at every
     // level: -O0's code loops too, and ScalarEvolution counts none of its loops there (their counters are in memory),
-    // so each counts a branch back at a time.
+    // so each counts a branch back at a time. `optimised` is whether the level is above it: the code generator lays an
+    // unoptimised function's frame out in another way (opt/StackGuard.h).
     struct LoopBudgetPass : llvm::PassInfoMixin<LoopBudgetPass>
     {
+        explicit LoopBudgetPass(bool optimised)
+            : optimised_(optimised)
+        {
+        }
+
         llvm::PreservedAnalyses run(llvm::Module& module, llvm::ModuleAnalysisManager& analyses);
 
         static bool isRequired()
         {
             return true;   // at -O0 too, and in a function marked optnone
         }
+
+    private:
+        bool optimised_;
     };
 } // namespace fminus::opt

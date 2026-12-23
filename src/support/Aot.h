@@ -95,7 +95,8 @@ namespace fminus::aot
     // With `loopBudget`, for a module compiled with the loop budget (ir::Options::loopBudget, opt/LoopBudget.h), the C
     // main sets the program's budget to it before the call, and when main runs past it says so on stderr
     // (fminus_rt_main_loop_budget) and exits with 3 instead of printing what main returned (a negative budget is -1,
-    // which stops main at its first check). The C main is then a host's code, which the pass leaves alone
+    // which stops main at its first check); and so when main would run out of stack (fminus_rt_main_stack;
+    // opt/StackGuard.h). The C main is then a host's code, which the pass leaves alone
     // (kLoopBudgetHostAttribute). For a module compiled with bounds checks (ir::Options::boundsCheck, its flag) that
     // has any, the C main reads the program's record after the call, and when main failed one says where on stderr
     // (opt::boundsMessage's words, fminus_rt_main_bounds) and exits with 4 instead. With either, it calls main through

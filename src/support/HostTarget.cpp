@@ -184,8 +184,8 @@ namespace fminus
         // Last of all, after the math kernels: the loops it counts are the ones the machine code will run, and nothing
         // the optimiser decides can depend on it.
         passes.registerOptimizerLastEPCallback(
-            [](llvm::ModulePassManager& modulePasses, llvm::OptimizationLevel, llvm::ThinOrFullLTOPhase) {
-                modulePasses.addPass(opt::LoopBudgetPass());
+            [](llvm::ModulePassManager& modulePasses, llvm::OptimizationLevel level, llvm::ThinOrFullLTOPhase) {
+                modulePasses.addPass(opt::LoopBudgetPass(level != llvm::OptimizationLevel::O0));
             });
         // ---- end of the loop budget ---------------------------------------------------------------------------------
 

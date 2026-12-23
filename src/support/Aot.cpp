@@ -8,6 +8,7 @@
 #include "ir/CodeGen.h"       // ir::kWebContextSymbol, ir::kFilesContextSymbol
 #include "opt/BoundsCheck.h"
 #include "opt/LoopBudget.h"
+#include "runtime/Runtime.h"
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/IR/Constants.h>
@@ -518,7 +519,15 @@ namespace fminus::aot
                                           llvm::Align(4), /*isVolatile=*/true, "stopped");
             llvm::BasicBlock* ranOut = llvm::BasicBlock::Create(context, "ran.out", entry);
             llvm::BasicBlock* within = llvm::BasicBlock::Create(context, "within", entry);
-            builder.CreateCondBr(builder.CreateICmpNE(stopped, builder.getInt32(0)), ranOut, within);
+            llvm::BasicBlock* outOfStack = llvm::BasicBlock::Create(context, "ran.out.of.stack", entry);
+            llvm::SwitchInst* how = builder.CreateSwitch(stopped, ranOut, 2);
+            how->addCase(builder.getInt32(0), within);
+            how->addCase(builder.getInt32(runtime::kStoppedByStack), outOfStack);
+            builder.SetInsertPoint(outOfStack);
+            builder.CreateCall(
+                module.getOrInsertFunction("fminus_rt_main_stack", builder.getVoidTy(), intType, pointerType),
+                {argc, argv});
+            builder.CreateRet(builder.getInt32(3));
             builder.SetInsertPoint(ranOut);
             builder.CreateCall(module.getOrInsertFunction("fminus_rt_main_loop_budget", builder.getVoidTy(), intType,
                                                           pointerType, builder.getInt64Ty()),

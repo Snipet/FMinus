@@ -118,7 +118,8 @@ namespace fminus::ir
 
         // The loop budget, runaway-loop protection (opt/LoopBudget.h): every branch back to the start of a loop, and
         // every call of a function that can call itself again, counts down the program's budget,
-        // fminus_rt_loop_budget (runtime/Runtime.h), and a call that runs out returns early with its flag set. The
+        // fminus_rt_loop_budget (runtime/Runtime.h), and a call that runs out returns early with its flag set; one
+        // that would run out of its thread's stack does too (opt/StackGuard.h). The
         // module defines the budget, unlimited until its host sets it, and records the option as the module flag
         // "fminus.loop-budget", for the pass at the end of the pipeline, wherever the module is optimised. A program
         // that declares a function of the budget's name is then an error. Off by default: the code is as it was.

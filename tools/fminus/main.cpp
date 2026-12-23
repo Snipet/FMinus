@@ -795,8 +795,9 @@ int main(int argc, char** argv)
         ->capture_default_str();
     app.add_option("--loop-budget", loopBudget,
                    "Compile with the loop budget, runaway-loop protection: a loop's iterations count (as it starts, "
-                   "for a loop whose count is known), and each call of a recursive function, and a call that takes more "
-                   "than this many returns early (--run's call, an executable's main; --emit ll and asm show the checks)")
+                   "for a loop whose count is known), and each call of a recursive function, and a call that takes "
+                   "more than this many, or would run out of stack, returns early (--run's call, an executable's main; "
+                   "--emit ll and asm show the checks)")
         ->check(CLI::NonNegativeNumber);
     app.add_flag("--bounds-check", boundsCheck,
                  "Compile with bounds checks, for development: an access outside an array the compiler can see (a[i], "
@@ -1308,6 +1309,11 @@ int main(int argc, char** argv)
         // and the status is 3.
         if (budget != nullptr)
         {
+            if (budget->stopped == fminus::runtime::kStoppedByStack)
+            {
+                llvm::errs() << std::format("fminus: --run: '{}' ran out of stack and returned early\n", run);
+                return 3;
+            }
             if (budget->stopped != 0)
             {
                 llvm::errs() << std::format("fminus: --run: '{}' ran past its loop budget of {} and returned early\n",

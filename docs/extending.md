@@ -5046,13 +5046,14 @@ through a `const float*`).
 ## Recipe 29: the loop budget, runaway-loop protection
 
 *In the compiler. Code: `src/opt/LoopBudget.h` and `.cpp` (`LoopBudgetPass`, and the budget's global,
-`loopBudgetGlobal`); `ir::Options::loopBudget` and its module flag in `src/ir/CodeGen.h` and `.cpp`; the pipeline's last
-pass in `src/support/HostTarget.cpp`; `Program::Options::loopBudget`, `setLoopBudget`, `loopBudgetLeft` and
-`loopBudgetExceeded` in `include/fminus/FMinus.h` and `src/api/FMinus.cpp`; `fminus --loop-budget n` in
+`loopBudgetGlobal`), and the stack's half of it, `src/opt/StackGuard.h` and `.cpp` with `src/runtime/Stack.cpp`;
+`ir::Options::loopBudget` and its module flag in `src/ir/CodeGen.h` and `.cpp`; the pipeline's last pass in
+`src/support/HostTarget.cpp`; `Program::Options::loopBudget`, `setLoopBudget`, `loopBudgetLeft`, `loopBudgetExceeded`
+and `stackExceeded` in `include/fminus/FMinus.h` and `src/api/FMinus.cpp`; `fminus --loop-budget n` in
 `tools/fminus/main.cpp`; an executable's in `addEntryPoint` (`src/support/Aot.cpp`), with
-`fminus_rt_loop_budget_state` and `fminus_rt_main_loop_budget` in `src/runtime/`. Tests:
-`tests/unit/LoopBudgetTest.cpp` (`[budget]`), `tests/library/LoopBudgetTest.cpp` and
-`tests/lit/fminus/loop-budget.fm`.*
+`fminus_rt_loop_budget_state`, `fminus_rt_main_loop_budget` and `fminus_rt_main_stack` in `src/runtime/`. Tests:
+`tests/unit/LoopBudgetTest.cpp` (`[budget]`) and `StackGuardTest.cpp` (`[stack]`), `tests/library/LoopBudgetTest.cpp`,
+and `tests/lit/fminus/loop-budget.fm` and `stack-guard.fm`.*
 
 A program that never stops holds the thread that called it. In a plugin that is the audio thread, and the host waits
 for its block: the whole session freezes, and the only way out is to kill the host. It takes one ordinary bug. This
@@ -5105,7 +5106,8 @@ below).
 - **Any other cycle** counts one at each branch back to its start: a `while` on the data, a loop that leaves through a
   `break`, the phase wrap above.
 - **A function that can call itself again** counts one each time it starts, so a recursion that runs long without a
-  loop runs out too.
+  loop runs out too. One that goes deep rather than long would run out of stack first, and is stopped before it does
+  (The stack, below).
 
 The count is the optimised code's, not the source's. A rotated loop branches back once less than it iterates, a
 vectorised loop once a vector of samples, an unrolled loop once a group of iterations, and a loop the optimiser
@@ -5199,7 +5201,7 @@ of its type, null or nothing:
 ```llvm
 budget.stop:
   store atomic i64 -1, ptr @fminus_rt_loop_budget monotonic, align 8
-  store atomic i32 1, ptr getelementptr inbounds ({ i64, i32 }, ptr @fminus_rt_loop_budget, i32 0, i32 1) monotonic, align 4
+  atomicrmw max ptr getelementptr inbounds ({ i64, i32, i64 }, ptr @fminus_rt_loop_budget, i32 0, i32 1), i32 1 monotonic, align 4
   ret float 0.000000e+00
 ```
 
@@ -5237,6 +5239,10 @@ wrote its count: a loop `for (float* p = a; p != e; ++p)` over a range written o
 charged (e - a - 4) / 4 unsigned, 2^62 - 2; two calls took `left` near `INT64_MIN`, and the third's charge wrapped it
 positive and let the loop write through memory.
 
+The flag is set with an `atomicrmw max` for the sake of a stop by the stack (below), which sets it to 2: whatever starts
+after one, the host's next call without `setLoopBudget` or a parallel region's next part, stops at the -1 it left, and a
+store would then say that it was the budget. It runs once a stop.
+
 The calls checked are direct calls of the program's functions that may stop, and calls of a runtime function handed
 one (a parallel region's body: the region's threads each count, and the caller checks after the region). Inline asm is
 no call, and FMinus has no function pointers: its only indirect call is an entry point's call of its body under
@@ -5249,13 +5255,93 @@ a loop that never ended was what made it), and its result may be 0 or null (`non
 `nofpclass` and a parameter's `returned` go, from it and from its calls). No pass of the optimiser runs after it, but
 the code generator reads some of these, and an attribute that is false is undefined behaviour waiting.
 
-### The budget, the program's own
+### The stack
 
-The budget is a global of the program, `fminus_rt_loop_budget`, the `{ int64_t left; int32_t stopped; }` of
-`runtime/Runtime.h`'s `fminus_rt_loop_budget_state`, defined unlimited until the host sets it:
+A budget of iterations does not see stack. A recursion that never ends is charged one a call, and at a hundred bytes a
+call it is through an audio thread's 512 KB (macOS) after five thousand of them, when a budget has hundreds of millions
+left; and `float scratch[200000];` is 800 KB as the function starts. Either ends the host. So in a program compiled with
+the budget, a call that would run out of stack stops before it does, as a spent budget stops one, with 2 in `stopped`
+rather than 1 (`kStoppedByStack`): `stackExceeded()` tells a host which it was, and `loopBudgetExceeded()` is true of
+both, so that a host that knows only the budget knows that the call was cut short.
+
+**Which functions check** (`StackGuard`, `src/opt/StackGuard.cpp`). A function's frame is estimated from its static
+allocas, after inlining, with those that are never live at once counted once, as the code generator's stack colouring
+will place them (the copies knob versioning makes of a method's local array, recipe 16, are such). At `-O0` the vectors
+that are live across a call are counted too, since each has a place of its own there: a hundred statements with a poly
+`sinf` make a frame of 10 KB on a machine with AVX2, and of 75 KB in 64 lanes (`-O1` keeps them in registers). What a
+call of it may take is its frame and the most its own calls may, down the call graph. A function checks when it can call
+itself again, since that has no bound, or when the sum is more than 128 KB. Every other program, which is nearly every
+one, has no check: the IR and the machine code are what the budget alone makes of it.
+
+**The check** comes before anything else in the function, the budget's count too:
 
 ```llvm
-@fminus_rt_loop_budget = dso_local global { i64, i32 } { i64 9223372036854775807, i32 0 }, align 8
+define i32 @fib(i32 %n)
+entry:
+  %stack = call ptr @llvm.stacksave.p0()                        ; the stack pointer
+  %0 = ptrtoint ptr %stack to i64
+  %stack.deepest = sub i64 %0, 256                              ; what its calls take before one of them checks
+  %stack.window = load atomic i64, ptr getelementptr inbounds ({ i64, i32, i64 }, ptr @fminus_rt_loop_budget, i32 0, i32 2) monotonic, align 8
+  %1 = sub i64 %stack.deepest, %stack.window
+  %stack.known = icmp ult i64 %1, 131072
+  br i1 %stack.known, label %stack.entered, label %stack.ask, !prof !3
+
+stack.ask:
+  %stack.left = call i32 @fminus_rt_stack_left(ptr getelementptr inbounds (...), i64 %stack.deepest)
+  %2 = icmp ne i32 %stack.left, 0
+  br i1 %2, label %stack.entered, label %stack.stop, !prof !3
+```
+
+Where the thread's stack ends is the runtime's to say (`fminus_rt_stack_left`, `src/runtime/Stack.cpp`):
+`pthread_get_stackaddr_np` and `pthread_get_stacksize_np` on macOS and `GetCurrentThreadStackLimits` on Windows, which
+read the thread's own record; on Linux glibc's `pthread_getattr_np`, which locks, allocates and makes a system call, so
+there each thread asks once and keeps the answer. It says yes while 64 KB (128 KB on Windows, whose file functions keep
+buffers of 64 KB on the stack; a quarter of a stack smaller than four times that) stay free below what the program is
+about to use, for what the program calls and what its frames spill.
+
+**The window** is why most checks do not ask. It is the budget's third word, `stack`: the lowest address of 128 KB that
+a stack is known to have, so a check that finds itself in it is a load, two subtractions, a compare and a branch. An
+answer moves it to where the question was. One word serves every thread, without a lock and without anything of a
+thread's for the code to find: two threads' stacks do not overlap, so a thread whose window another has taken sees
+itself outside, asks, and takes it back. The window can only save a question. What stops a call is always the runtime's
+answer, about the thread that asked.
+
+`setLoopBudget` sets it too. On Linux, where the question is not for an audio thread, it is the 128 KB below the frame
+that calls `setLoopBudget`: the host is taken to have left the call that much, and a call that stays within it asks
+nothing (`StackGuardTest.cpp` proves it: no heap call, and no system call under seccomp's strict mode). A call that goes
+deeper asks, once a thread. A parallel region's other threads would take the window from its caller, so there the pool's
+threads ask when they are made, and then leave it alone (`prepareStackOfPoolThread`): every check of theirs is a call of
+the runtime, which has the answer at hand. Two of the host's threads that run one `Program` at once do take it from each
+other, so each may ask at its first check, however shallow: once a thread. On macOS and Windows the question is as good
+as free, so there `setLoopBudget` leaves no window, the first check of a call asks, and nothing is taken on trust.
+
+**A large frame** is made after the check. A function's prologue makes its frame before its first instruction, and on
+Windows touches every page of it (`__chkstk`), so a function that checks and whose frame is more than 16 KB becomes two:
+its body, `big.stack`, internal and never inlined, and `big`, which checks for both and calls it (a tail call). A
+smaller frame is counted by whoever calls the function. `Program::codeRanges` gives `big` as an entry point's code, as
+it does a flushing entry's wrapper, and the body as the function's.
+
+Three designs were weighed against this one. Asking the runtime at every check, through a `thread_local`, costs a call
+each time, and a thread's first touch of a library's `thread_local` may allocate (a library loaded with `dlopen`, as a
+plugin is): the window keeps both off the usual path. A limit relative to the host's call alone, a fixed number of
+bytes, needs no question at all, but stops a program that has the stack and needs it: 128 KB of a Linux thread's 8 MB.
+And a limit handed from call to call as a hidden parameter needs no shared word, but changes the type of every function
+on the way.
+
+What still ends the host: a call made with less stack left than the program's unchecked calls and the runtime need, so a
+host's thread should have 192 KB left where it calls a program (256 KB on Windows); a frame that spills more than what
+is kept free beside what was estimated, which takes some ten thousand statements in one unoptimised function; a
+recursion on a stack that is not its thread's own, a coroutine's, of which the system knows nothing, or on Linux with a
+C library other than glibc, where nothing is stopped; and a recursion outside the program, in an external function it
+calls.
+
+### The budget, the program's own
+
+The budget is a global of the program, `fminus_rt_loop_budget`, the `{ int64_t left; int32_t stopped; int64_t stack; }`
+of `runtime/Runtime.h`'s `fminus_rt_loop_budget_state`, defined unlimited until the host sets it, and with no window:
+
+```llvm
+@fminus_rt_loop_budget = dso_local global { i64, i32, i64 } { i64 9223372036854775807, i32 0, i64 -9223372036854775808 }, align 8
 ```
 
 Three reasons for a global of the module rather than one of the runtime's or the host's. Each `Program` has its own, so
@@ -5297,23 +5383,24 @@ compare-and-swap loop on x86-64).
 - `setLoopBudget(n)` sets `left` to n (a negative n to -1, which stops a call at its first check) and clears the flag;
   the host calls it before each call it limits. What is left carries over otherwise: after a call that ran out, the
   next stops at its first check.
-- `loopBudgetExceeded()` reads the flag, `loopBudgetLeft()` what is left (what was set less what the calls since took,
-  -1 once one ran out), each a relaxed load: the audio thread may call them.
+- `loopBudgetExceeded()` reads the flag, `stackExceeded()` whether it was the stack that set it, `loopBudgetLeft()` what
+  is left (what was set less what the calls since took, -1 once one ran out), each a relaxed load: the audio thread may
+  call them.
 - After a call that ran out, the host silences the program and re-initialises the instance before it runs it again, or
   throws it away (Stopping, and returning, above).
 - A program compiled without the option reads and writes a budget nothing counts down: `loopBudgetExceeded()` is
   false.
 - `fminus --run f ... --loop-budget n` sets it for the call and says on stderr what the call took, or that it ran past
   it (status 3, and what it printed is what it returned early). `fminus --emit exe --loop-budget n` makes the C main a
-  host: it sets the budget before main and, when main runs out, says so on stderr (`fminus_rt_main_loop_budget`) and
-  exits with 3. That main is the host's, so the pass leaves it alone (`kLoopBudgetHostAttribute`), and it calls the
-  program's `main` through its address passed through an empty inline asm (`call ptr asm "", "=r,0"(ptr
-  @fminus.main)`, as `Denormals::Flush`'s wrapper calls its body, recipe 20). Until the pass puts the program's checks
-  in, a `main` whose loop never ends never returns, and touches no budget: called directly, FunctionAttrs marked it
-  `noreturn`, and SimplifyCFG deleted everything after its call, the flag's check, the message and the `ret 3`, for an
-  `unreachable`; the stopped call returned into it and trapped (status 133 on arm64) from `-O1` up. An indirect call
-  carries none of `main`'s attributes, and no inliner inlines it. The C main's own accesses of the budget are volatile
-  besides.
+  host: it sets the budget before main and, when main runs out, says so on stderr (`fminus_rt_main_loop_budget`, or
+  `fminus_rt_main_stack` when it was the stack) and exits with 3. That main is the host's, so the pass leaves it alone
+  (`kLoopBudgetHostAttribute`), and it calls the program's `main` through its address passed through an empty inline asm
+  (`call ptr asm "", "=r,0"(ptr @fminus.main)`, as `Denormals::Flush`'s wrapper calls its body, recipe 20). Until the
+  pass puts the program's checks in, a `main` whose loop never ends never returns, and touches no budget: called
+  directly, FunctionAttrs marked it `noreturn`, and SimplifyCFG deleted everything after its call, the flag's check, the
+  message and the `ret 3`, for an `unreachable`; the stopped call returned into it and trapped (status 133 on arm64)
+  from `-O1` up. An indirect call carries none of `main`'s attributes, and no inliner inlines it. The C main's own
+  accesses of the budget are volatile besides.
 
 ### What it changes for programs and hosts
 
@@ -5322,10 +5409,10 @@ compare-and-swap loop on x86-64).
   compares kernels of each kind, and the measurements below every example's); a program cannot name a function
   `fminus_rt_loop_budget`; compile() generates the machine code; the IR shows the checks and the attributes above. A
   call that runs out leaves its instance as the optimised code had it, which the host re-initialises.
-- **What it does not catch**: a loop charged a count it will not keep (undefined behaviour, above); a recursion deeper
-  than the stack, which overflows it before a larger budget runs out; time spent outside the program, in an external
-  function it calls; and a loop whose iterations are each slow, which a count of iterations does not see as time. A
-  budget of iterations is no clock, and a host that wants one sets the budget from what its blocks take.
+- **What it does not catch**: a loop charged a count it will not keep (undefined behaviour, above); a stack it cannot
+  know (The stack, above, has the cases); time spent outside the program, in an external function it calls; and a loop
+  whose iterations are each slow, which a count of iterations does not see as time. A budget of iterations is no clock,
+  and a host that wants one sets the budget from what its blocks take.
 
 ### Tests
 
@@ -5347,6 +5434,17 @@ compare-and-swap loop on x86-64).
   option; `--run`'s counts and messages, an executable's main and its call through the laundered address, a `while
   (1)` main built at `-O2` that exits with 3, the reserved name; and `Inputs/loop-budget/region.fm`, a region's body
   and what it calls writing back with `atomicrmw min`, a function only the caller runs with a store.
+- `tests/unit/StackGuardTest.cpp`, at each level, on threads whose stacks have a size of the test's choosing: a
+  recursion that never ends (through itself, two functions, a method, a parallel region's threads and a region that
+  starts itself) and local arrays larger than the stack stop, with every caller; what fits runs and computes what it
+  does without the budget, a 2 MB recursion on a 16 MB stack too; arrays that share a place are counted once, and an
+  unoptimised function's vectors; another thread's window and a signal handler's own stack stop nothing; a thread's
+  first call, within `setLoopBudget`'s window, allocates nothing and makes no system call (Linux), and in a parallel
+  region allocates nothing; the module passes LLVM's verifier, and no function calls one that uses memory it says it
+  leaves alone; and which programs have a check. `tests/library/LoopBudgetTest.cpp` has the same through `Program`, with
+  `stackExceeded`, which the calls after a stop do not change, `CallTest.cpp` the status and
+  the message, `ProfileTest.cpp` the two ranges of a function made apart, and `tests/lit/fminus/stack-guard.fm` the IR,
+  `--run`'s messages and an executable's.
 
 ### Measurements
 
@@ -5379,6 +5477,11 @@ blocks is in memory, a loop of a few instructions takes up to twice as long (the
 analyses, and the code it adds): the saturator 58 ms to 63, the convolver 98 to 114, under the same load. None of
 these kernels has a parallel region: a function a region's threads run writes its count back with an atomic min
 (`LDSMIN` on arm64) at each call and return instead of a store, which these numbers do not measure.
+
+Nor has any of them a check of its stack: their code is the same with it and without. A recursion has one a call. On
+x86-64 (Linux, `-O2`), `fib(40)`'s 229 million counts and a method that calls itself twice (254 million) took what they
+took with the budget before the check was added, 0.66 s and 0.96 s, within the measure's 2%; without the budget, 0.42 s
+and 0.48 s.
 
 ## Recipe 30: bounds checks, for development builds
 
@@ -6828,12 +6931,13 @@ no method runs on its arguments and what they point to: FMinus has no variables 
 ### The safety options
 
 A call by name is a call: in a program compiled with the loop budget it counts against the budget, and one that runs
-out returns early, `Status::OutOfBudget`, with `loopBudgetExceeded()` set and the value it returned early (0); with
-bounds checks, a check that fails stops it, `Status::OutOfBounds`, with the record's check as the result's `violation`,
-which `message()` words ("'tap' stopped: program.fm:17:16: index 4 out of bounds for 'taps' of type 'float[4]'"), a 2-D
-array's dimension by dimension. The bounds record is read first, since a check that failed is why a call that also ran
-out stopped where it did. Each status is the Program's state after the call, so a host sets the budget and clears the
-record before each call, as for a call through a pointer, and re-initialises an instance a stopped call ran on.
+out returns early, `Status::OutOfBudget`, with `loopBudgetExceeded()` set and the value it returned early (0), or, when
+it was the stack that ran out (recipe 29), `Status::OutOfStack`, with `stackExceeded()` set too; with bounds checks, a
+check that fails stops it, `Status::OutOfBounds`, with the record's check as the result's `violation`, which `message()`
+words ("'tap' stopped: program.fm:17:16: index 4 out of bounds for 'taps' of type 'float[4]'"), a 2-D array's dimension
+by dimension. The bounds record is read first, since a check that failed is why a call that also ran out stopped where
+it did. Each status is the Program's state after the call, so a host sets the budget and clears the record before each
+call, as for a call through a pointer, and re-initialises an instance a stopped call ran on.
 
 The budget and the record are the Program's, one of each, which every thread's calls share, so a status is the call's
 own only when no other call of the Program overlaps it. Two threads calling at once share one failure: the call that
@@ -9589,7 +9693,7 @@ passes call to make each of those blocks' return, first calls `abandonScopes`, w
 ```llvm
 budget.stop:
   store atomic i64 -1, ptr @fminus_rt_loop_budget monotonic, align 8
-  store atomic i32 1, ptr getelementptr inbounds ({ i64, i32 }, ptr @fminus_rt_loop_budget, i32 0, i32 1) monotonic, align 4
+  atomicrmw max ptr getelementptr inbounds ({ i64, i32, i64 }, ptr @fminus_rt_loop_budget, i32 0, i32 1), i32 1 monotonic, align 4
   %web.context12 = load ptr, ptr @fminus_web_context, align 8
   %within.abandoned13 = call i32 @fminus_web_http_within_abandon(ptr %web.context12)
   ret float 0.000000e+00

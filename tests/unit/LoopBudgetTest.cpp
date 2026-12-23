@@ -232,7 +232,7 @@ TEST_CASE("a loop whose count may not fit an int64_t counts a branch back at a t
         auto context = std::make_unique<llvm::LLVMContext>();
         llvm::SMDiagnostic diagnostic;
         std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(
-            "@fminus_rt_loop_budget = global { i64, i32 } { i64 9223372036854775807, i32 0 }, align 8\n"
+            "@fminus_rt_loop_budget = global { i64, i32, i64 } { i64 9223372036854775807, i32 0, i64 0 }, align 8\n"
             "define void @bytes(ptr %a, ptr %e) {\n"
             "entry:\n"
             "  %empty = icmp eq ptr %a, %e\n"

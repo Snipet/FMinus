@@ -90,6 +90,12 @@ extern "C" void fminus_rt_main_loop_budget(std::int32_t argc, char** argv, std::
                  static_cast<long long>(budget));
 }
 
+extern "C" void fminus_rt_main_stack(std::int32_t argc, char** argv) noexcept
+{
+    const char* program = argc > 0 ? argv[0] : "fminus";
+    std::fprintf(stderr, "%s: 'main' ran out of stack and returned early\n", program);
+}
+
 extern "C" void fminus_rt_main_bounds(std::int32_t argc, char** argv, const char* before, std::int64_t index,
                                       const char* after) noexcept
 {

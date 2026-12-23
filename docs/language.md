@@ -423,7 +423,8 @@ Loops make progress as C11 says (6.8.5p6), not as C++ does: a `while` or `for` w
 expression and which runs for ever without effects is undefined, so LLVM may delete such a loop whose results go
 unused, while `while (1)` and `for (;;)` may run for ever. A function as a whole is not assumed to make progress, as a
 C++ one is. A host that would rather a loop did not run for ever compiles with a loop budget
-(`Program::Options::loopBudget`, `fminus --loop-budget n`): no change to the language, a limit on what a call takes.
+(`Program::Options::loopBudget`, `fminus --loop-budget n`): no change to the language, a limit on what a call takes. It
+stops a recursion too deep for the stack, and a function whose local arrays are too large for it, as well.
 
 An index outside its array is undefined, as in C. A host that would rather it stopped the call compiles with bounds
 checks (`Program::Options::boundsCheck`, `fminus --bounds-check`), for a development build: every access whose array

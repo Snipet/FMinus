@@ -7,8 +7,10 @@
 //     passes through some cycle's header from inside that cycle, so no path can go round for ever uncounted;
 //   - it can call itself again through its calls, and through the functions it hands a runtime function (a parallel
 //     region's body, which fminus_rt_parallel_for runs). Its entry counts one, so a recursion that runs long without a
-//     loop runs out too (and one that would run out of stack first, if the budget is the smaller).
-// A function may stop when it counts, or calls a function that may stop (directly, or by handing it to a runtime
+//     loop runs out too.
+// A function that can call itself again, or whose locals are large, also checks that its thread's stack has room,
+// before it counts anything (opt/StackGuard.h, whose checks go in once a function's counts have). A function may stop
+// when it counts, checks its stack, or calls a function that may stop (directly, or by handing it to a runtime
 // function). Each one that may stop checks the flag after such a call, and returns at once if it is set. An indirect
 // call is not followed (opt/EarlyReturn.h, reachedFunctions): FMinus has no function pointers, and the only indirect
 // call it makes in the program is an entry point's call of its body under Denormals::Flush (ir/Denormals.cpp), whose
@@ -34,9 +36,12 @@
 //   ...
 //   budget.stop:                                     ; ran out: -1 for what is left, the flag set, and return
 //     store atomic i64 -1, ptr @fminus_rt_loop_budget monotonic, align 8
-//     store atomic i32 1, ptr getelementptr inbounds ({ i64, i32 }, ptr @fminus_rt_loop_budget, i32 0, i32 1)
+//     atomicrmw max ptr getelementptr inbounds ({ i64, i32, i64 }, ptr @fminus_rt_loop_budget, i32 0, i32 1), i32 1
 //         monotonic, align 4
 //     ret float 0.000000e+00
+//
+// The flag is set with a max so that a stack stop's, the greater, stands: a call that starts at the -1 it left (the
+// host's next without setLoopBudget, or a region's part) stops here for want of a budget, and is not why the first did.
 //
 // Before each return, and before each call of a function that may stop, it writes the count back to the budget, and
 // after such a call it checks the flag and reads the count again:
@@ -87,6 +92,8 @@
 #include "opt/LoopBudget.h"
 
 #include "opt/EarlyReturn.h"
+#include "opt/StackGuard.h"
+#include "runtime/Runtime.h"
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/STLExtras.h>
@@ -122,18 +129,12 @@ namespace fminus::opt
 {
     namespace
     {
-        // The budget's type, runtime/Runtime.h's fminus_rt_loop_budget_state: { int64_t left; int32_t stopped; }.
-        llvm::StructType* budgetType(llvm::LLVMContext& context)
-        {
-            return llvm::StructType::get(llvm::Type::getInt64Ty(context), llvm::Type::getInt32Ty(context));
-        }
-
         struct Facts
         {
             bool done = false;         // changed already, by an earlier run of the pass (kLoopBudgetAttribute)
             bool cycles = false;       // has a cycle
             bool recursive = false;    // can call itself again
-            bool mayStop = false;      // counts, or calls a function that may stop
+            bool mayStop = false;      // counts, checks its stack, or calls a function that may stop
             bool concurrent = false;   // may run on a parallel region's threads: handed to a runtime function, or
                                        // reached from one that is
             llvm::SmallVector<llvm::Function*, 8> reaches;   // the functions its calls run, with repeats
@@ -182,7 +183,7 @@ namespace fminus::opt
                 , i32_(llvm::Type::getInt32Ty(context_))
                 , left_(&budget)
                 , stopped_(llvm::ConstantExpr::getInBoundsGetElementPtr(
-                      budgetType(context_), &budget,
+                      loopBudgetType(context_), &budget,
                       llvm::ArrayRef<llvm::Constant*>{llvm::ConstantInt::get(i32_, 0), llvm::ConstantInt::get(i32_, 1)}))
                 , unlikely_(llvm::MDBuilder(context_).createUnlikelyBranchWeights())
             {
@@ -431,9 +432,11 @@ namespace fminus::opt
                 llvm::StoreInst* out =
                     at.CreateAlignedStore(llvm::ConstantInt::getSigned(i64_, -1), left_, llvm::Align(8));
                 out->setAtomic(llvm::AtomicOrdering::Monotonic);
-                llvm::StoreInst* raise =
-                    at.CreateAlignedStore(llvm::ConstantInt::get(i32_, 1), stopped_, llvm::Align(4));
-                raise->setAtomic(llvm::AtomicOrdering::Monotonic);
+                // Not over what a call the stack stopped says (runtime::kStoppedByStack is the greater), whose -1 may
+                // be what brings this one here.
+                at.CreateAtomicRMW(llvm::AtomicRMWInst::Max, stopped_,
+                                   llvm::ConstantInt::get(i32_, runtime::kStoppedByBudget), llvm::MaybeAlign(4),
+                                   llvm::AtomicOrdering::Monotonic);
                 returnEarly(at, function_);
                 return stop_;
             }
@@ -474,6 +477,12 @@ namespace fminus::opt
         };
     } // namespace
 
+    llvm::StructType* loopBudgetType(llvm::LLVMContext& context)
+    {
+        return llvm::StructType::get(llvm::Type::getInt64Ty(context), llvm::Type::getInt32Ty(context),
+                                     llvm::Type::getInt64Ty(context));
+    }
+
     llvm::GlobalVariable* loopBudgetGlobal(llvm::Module& module)
     {
         if (llvm::GlobalVariable* existing = module.getNamedGlobal(kLoopBudgetSymbol))
@@ -482,11 +491,12 @@ namespace fminus::opt
         // Unlimited until the host sets it (Program::setLoopBudget), so that a program runs as it would without the
         // budget until then.
         llvm::Constant* unlimited = llvm::ConstantStruct::get(
-            budgetType(context),
+            loopBudgetType(context),
             {llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), std::numeric_limits<std::int64_t>::max()),
-             llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0)});
-        auto* budget = new llvm::GlobalVariable(module, budgetType(context), false, llvm::GlobalValue::ExternalLinkage,
-                                                unlimited, kLoopBudgetSymbol);
+             llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0),
+             llvm::ConstantInt::getSigned(llvm::Type::getInt64Ty(context), runtime::kNoStackWindow)});
+        auto* budget = new llvm::GlobalVariable(module, loopBudgetType(context), false,
+                                                llvm::GlobalValue::ExternalLinkage, unlimited, kLoopBudgetSymbol);
         budget->setAlignment(llvm::Align(8));
         budget->setDSOLocal(true);   // the program's own: reached directly, not through a GOT
         return budget;
@@ -534,6 +544,18 @@ namespace fminus::opt
                 continue;
             these.recursive = recursive(function, facts);
             these.mayStop = counts(these);
+        }
+        // The functions that check how much stack they have left (opt/StackGuard.h), which may stop too.
+        std::vector<llvm::Function*> fresh;
+        llvm::copy_if(order, std::back_inserter(fresh), [&](llvm::Function* function) { return !facts[function].done; });
+        const StackGuard stack(
+            fresh, optimised_,
+            [&](llvm::Function& function) -> llvm::ArrayRef<llvm::Function*> { return facts.at(&function).reaches; },
+            [&](llvm::Function& function) { return facts.at(&function).recursive; });
+        for (llvm::Function* function : fresh)
+        {
+            if (stack.guards(*function))
+                facts[function].mayStop = true;
         }
         // The functions a parallel region's threads may run: those handed to a runtime function, and every function
         // they reach.
@@ -591,6 +613,8 @@ namespace fminus::opt
             if (!these.mayStop || these.done)
                 continue;
             Instrument(*function, these, facts, *budget).run();
+            if (stack.guards(*function))
+                stack.add(*function, *budget);
             changed = true;
         }
         return changed ? llvm::PreservedAnalyses::none() : llvm::PreservedAnalyses::all();

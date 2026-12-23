@@ -1,0 +1,125 @@
+// The stack guard (opt/StackGuard.h), which goes with the loop budget (--loop-budget n): a recursion that never ends, or
+// a local array larger than the stack, stops the call before its thread's stack runs out, as a spent budget does (exit
+// status 3), and says that it was the stack. A function that can call itself again checks where it starts; one whose
+// locals are large checks before a function of its own makes their frame; and no other function checks.
+// RUN: not fminus %s -O0 --run dive 1000000000 --loop-budget 100000000000 2>&1 | FileCheck %s --check-prefix=DIVE
+// RUN: not fminus %s -O2 --run dive 1000000000 --loop-budget 100000000000 2>&1 | FileCheck %s --check-prefix=DIVE
+// RUN: not fminus %s --run dive 1000000000 --loop-budget 100 2>&1 | FileCheck %s --check-prefix=BUDGET
+// RUN: fminus %s -O2 --run dive 10000 --loop-budget 100000 2>&1 | FileCheck %s --check-prefix=FITS
+// RUN: not fminus %s -O0 --run enormous 5 --loop-budget 100000 2>&1 | FileCheck %s --check-prefix=ENORMOUS
+// RUN: not fminus %s -O2 --run enormous 5 --loop-budget 100000 2>&1 | FileCheck %s --check-prefix=ENORMOUS
+// RUN: fminus %s -O2 --run large 5 --loop-budget 100000 2>&1 | FileCheck %s --check-prefix=LARGE
+// RUN: not fminus %s -O2 --denormals=flush --run entry 1000000000 --loop-budget 100000000000 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ENTRY
+// RUN: fminus %s --emit exe --loop-budget 100000000000 -o %t
+// RUN: %t 100 | FileCheck %s --check-prefix=MAIN
+// RUN: not %t 1000000000 2>&1 | FileCheck %s --check-prefix=MAINOUT
+// RUN: fminus %s -O0 --loop-budget 0 | FileCheck %s --check-prefix=O0
+// RUN: fminus %s -O2 --loop-budget 0 | FileCheck %s --check-prefix=O2
+// RUN: fminus %s -O2 | FileCheck %s --check-prefix=OFF
+
+float dive(int n)
+{
+    return n <= 0 ? 0 : 1 + 0.5f * dive(n - 1);
+}
+
+float fold(float* a, int n)
+{
+    for (int i = 0; i < n; ++i)
+        a[i] = 0.5f * (float)i;
+    float sum = 0;
+    for (int i = n - 1; i >= 0; --i)
+        sum = sum + a[i] * a[n - 1 - i];
+    return sum;
+}
+
+float enormous(int n)   // 400 MB
+{
+    float a[100000000];
+    return 1 + fold(a, n);
+}
+
+float large(int n)   // 200 KB: more than any thread is sure to have, less than this one has
+{
+    float a[50000];
+    return fold(a, n);
+}
+
+float modest(int n)   // 100 KB
+{
+    float a[25000];
+    return fold(a, n);
+}
+
+float entry(int n) [[clang::nonblocking]]
+{
+    return dive(n);
+}
+
+float main(float x)
+{
+    return dive((int)x);
+}
+
+// DIVE: fminus: --run: 'dive' ran out of stack and returned early
+// DIVE-NEXT: 0
+// BUDGET: fminus: --run: 'dive' ran past its loop budget of 100 and returned early
+// FITS: fminus: --run: 'dive' took {{[0-9]+}} of its loop budget of 100000
+// FITS-NEXT: 2
+// ENORMOUS: fminus: --run: 'enormous' ran out of stack and returned early
+// ENORMOUS-NEXT: 0
+// LARGE: fminus: --run: 'large' took {{[0-9]+}} of its loop budget of 100000
+// LARGE-NEXT: 2.5
+// ENTRY: fminus: --run: 'entry' ran out of stack and returned early
+// ENTRY-NEXT: 0
+// MAIN: 2
+// MAINOUT: 'main' ran out of stack and returned early
+
+// Before the budget's count, and anything else but the frame. What a recursion needs is one more of its frames.
+// O0-LABEL: define float @dive(i32 %n)
+// O0:         %stack = call ptr @llvm.stacksave.p0()
+// O0-NEXT:    %[[AT:[0-9]+]] = ptrtoint ptr %stack to i64
+// O0-NEXT:    %stack.deepest = sub i64 %[[AT]], {{2[56][0-9]}}
+// O0-NEXT:    %stack.window = load atomic i64, ptr getelementptr inbounds ({ i64, i32, i64 }, ptr @fminus_rt_loop_budget, i32 0, i32 2) monotonic, align 8
+// O0-NEXT:    %[[INTO:[0-9]+]] = sub i64 %stack.deepest, %stack.window
+// O0-NEXT:    %stack.known = icmp ult i64 %[[INTO]], 131072
+// O0-NEXT:    br i1 %stack.known, label %stack.entered, label %stack.ask, !prof [[LIKELY:![0-9]+]]
+// O0:       stack.ask:
+// O0-NEXT:    %stack.left = call i32 @fminus_rt_stack_left(ptr getelementptr inbounds ({ i64, i32, i64 }, ptr @fminus_rt_loop_budget, i32 0, i32 2), i64 %stack.deepest)
+// O0-NEXT:    %[[LEFT:[0-9]+]] = icmp ne i32 %stack.left, 0
+// O0-NEXT:    br i1 %[[LEFT]], label %stack.entered, label %stack.stop, !prof [[LIKELY]]
+// O0:       stack.entered:
+// O0-NEXT:    %budget.start = load atomic i64, ptr @fminus_rt_loop_budget monotonic, align 8
+// O0:       stack.stop:
+// O0-NEXT:    store atomic i64 -1, ptr @fminus_rt_loop_budget monotonic, align 8
+// O0-NEXT:    store atomic i32 2, ptr getelementptr inbounds ({ i64, i32, i64 }, ptr @fminus_rt_loop_budget, i32 0, i32 1) monotonic, align 4
+// O0-NEXT:    ret float 0.000000e+00
+
+// A large frame is its body's, a function apart, which the check comes before.
+// O0-LABEL: define float @enormous(i32 %n)
+// O0-NEXT:  entry:
+// O0-NEXT:    %stack = call ptr @llvm.stacksave.p0()
+// O0:         %stack.deepest = sub i64 %{{[0-9]+}}, 400000{{[0-9][0-9][0-9]}}
+// O0:       stack.entered:
+// O0-NEXT:    %[[RESULT:[0-9]+]] = tail call float @enormous.stack(i32 %n)
+// O0-NEXT:    ret float %[[RESULT]]
+// O0-LABEL: define float @modest(i32 %n)
+// O0-NOT:     stacksave
+// O0:         call float @fold(
+// O0-LABEL: define float @entry(i32 %n)
+// O0-NOT:     stacksave
+// O0:         call float @dive(
+// O0-LABEL: define internal float @enormous.stack(i32 %n)
+// O0-SAME:    #[[APART:[0-9]+]]
+// O0:         %a = alloca [100000000 x float]
+// O0: attributes #[[APART]] = { noinline
+
+// O2-LABEL: define float @dive(i32 %n)
+// O2:         call ptr @llvm.stacksave.p0()
+// O2-LABEL: define float @enormous(i32 %n)
+// O2:         tail call float @enormous.stack(i32 %n)
+// O2-LABEL: define float @modest(i32 %n)
+// O2-NOT:     stacksave
+// O2-LABEL: define float @entry(i32 %n)
+
+// OFF-NOT: {{stacksave|fminus_rt_stack}}
