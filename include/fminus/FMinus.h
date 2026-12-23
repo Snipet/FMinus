@@ -34,11 +34,31 @@
 // A module's method is a function too, named as C++ qualifies it, whose first parameter is the instance it runs on:
 // `float tick(float x)` in `module OnePole` is function<float(void*, float)>("OnePole::tick", errors).
 //
-// Threads: compile(), and the first look-up of each function, run LLVM's optimiser and code generator on the calling
-// thread. They take milliseconds and allocate, so in a plugin they run off the audio thread, and the pointer is handed
-// over (an std::atomic does). Calling a JIT'd function is a plain call; mark the ones the audio thread calls
+// Threads: compile(), and the first look-up of each function, run LLVM's optimiser and code generator, and return when
+// they have. They take milliseconds and allocate, so in a plugin they run off the audio thread, and the pointer is
+// handed over (an std::atomic does). Calling a JIT'd function is a plain call; mark the ones the audio thread calls
 // [[clang::nonblocking]], and FMinus refuses any that could reach malloc, calloc or free. Different Programs may
 // compile and look up on different threads at once.
+//
+// The compiler's stack: a compiler recurses with a program's nesting, so that part of compile() and of the first
+// look-up runs on threads of FMinus's, each made for its part and gone when the call returns, whose stack is 256 MB
+// (address space, of which it touches what it uses, in a process that locks its memory too). The calling thread waits,
+// and its own stack may be small, whatever the program. Such a thread has the caller's floating-point mode, locale and
+// priority. What the host gives compile() to call, Options::include, is called on the calling thread, and the program's
+// code is linked there. A program that nests past the limits (256 brackets of a kind, 256 loops, 16384 levels of an
+// expression or of else ifs: docs/language.md) does not compile, and a function that computes one value from the last
+// more than 65536 times over, however flat, compiles unoptimised: when a call of a function of that program would then
+// need more than 64 KB of its thread's stack beside its arrays, compile() or the first look-up fails, and says so. The
+// compiler's stack is smaller in a process whose address space is limited (ulimit -v, on Linux): a quarter of what is
+// left at most. When the system has no thread to give, or under 256 MB are left, the compiler runs on the caller's.
+//
+// The program is another matter: each call of it runs on the stack of the thread that makes the call, an init's right
+// after compile() too (setLoopBudget, below, says how much that thread should have left).
+//
+// As the call waits for a new thread, never compile, or look a function up first, where the caller holds the dynamic
+// loader's lock: in Windows' DllMain, or in the constructor of a library's static object, which runs as the library
+// loads. A new thread may need that lock (on Windows each does, to begin), and the two would wait for ever. Compile
+// once the library has loaded, from a function the host calls.
 //
 // A program's own threads: its parallel for loops and parallel { } blocks run on FMinus's pool, a thread for each core
 // but one, shared by every Program in the process. The first Program with a parallel region starts it when it
@@ -170,8 +190,8 @@ namespace fminus
         };
 
         // The file of `#include "name"` in the file named `from` (Options::fileName, or an IncludedFile's fileName),
-        // or nothing when there is none: the error "'name' file not found". It runs on the compiling thread, once for
-        // each #include read.
+        // or nothing when there is none: the error "'name' file not found". It runs on the thread that called
+        // compile(), once for each #include read.
         using IncludeResolver =
             std::function<std::optional<IncludedFile>(std::string_view name, std::string_view from)>;
 
@@ -186,8 +206,8 @@ namespace fminus
         //              Options::optimisation, FMinus's own passes among them. It is what fminus --emit ll prints for
         //              the same source and options, its file named as Options::fileName (optimisedIr).
         //   Both       Lowered and Optimised.
-        // To print the optimised IR, compile() runs the optimiser itself, on its calling thread, and the first look-up
-        // of a function then runs only the code generator. A text does not change once compile() has returned, so any
+        // To print the optimised IR, compile() runs the optimiser itself, and the first look-up of a function then runs
+        // only the code generator. A text does not change once compile() has returned, so any
         // thread may read it while the Program lives.
         enum class KeepIr
         {
@@ -392,7 +412,7 @@ namespace fminus
         Program& operator=(const Program&) = delete;
 
         // The function `name`, as a pointer of type Signature*, which must be its declaration's C type (above). It is
-        // compiled now, on this thread, if it has not been yet. nullptr, with `errors` set, when the program has no
+        // compiled now, if it has not been yet. nullptr, with `errors` set, when the program has no
         // such function.
         template <typename Signature>
         Signature* function(std::string_view name, std::string& errors)
@@ -888,7 +908,7 @@ namespace fminus
         // source. A host that keeps an instance across a recompile, knowing its layout is the same, passes it with the
         // new Program's Module.
         //
-        // Threads: callable() compiles, on the calling thread, the code that calls the function, the first time it is
+        // Threads: callable() compiles the code that calls the function, and returns when it has, the first time it is
         // asked for it: a thunk of a few instructions, which loads each argument as the function's parameter type and
         // calls it as C does, through the target's calling convention. That takes a millisecond or so, allocates and
         // takes the Program's lock (and compiles the program's code, if no function was looked up yet), so it runs off
@@ -1069,8 +1089,9 @@ namespace fminus
                 NoFunction,    // the program defines no function of the name (it may declare one: a prototype alone)
                 Unsupported,   // the function takes or returns a type call() does not pass (above)
                 LinkError,     // the function is the program's, but its code did not link (a function it calls is
-                               // declared and defined nowhere), or the code that calls it did not compile: LLVM's
-                               // words, "'g' cannot be called: Failed to materialize symbols: ..."
+                               // declared and defined nowhere) or takes too much stack (above), or the code that
+                               // calls it did not compile: LLVM's words mostly, "'g' cannot be called: Failed to
+                               // materialize symbols: ..."
                 Mismatch,      // the arguments are not the function's: their number, a type, a null instance, a pointer
                                // not aligned, an instance of another Program's module, a Callable of another Program's
                 OutOfBudget,   // it ran out of the loop budget and returned early (loopBudgetExceeded)
@@ -1108,10 +1129,10 @@ namespace fminus
             const Callable* function_ = nullptr;   // the Callable that ran, for message()
         };
 
-        // The function `name` (a method as "Osc::tick") as call() calls it, its thunk compiled now, on this thread, if
-        // it has not been yet; nullptr, with `errors` set, when the program defines no such function, call() cannot
-        // pass one of its types, or its code does not link (CallResult::Status, above). A function the program only
-        // declares (`float atanf(float x);`, the C library's) is none of its own, and has no Callable.
+        // The function `name` (a method as "Osc::tick") as call() calls it, its thunk compiled now, if it has not been
+        // yet; nullptr, with `errors` set, when the program defines no such function, call() cannot pass one of its
+        // types, or its code does not link (CallResult::Status, above). A function the program only declares
+        // (`float atanf(float x);`, the C library's) is none of its own, and has no Callable.
         const Callable* callable(std::string_view name, std::string& errors);
 
         // Calls `function`, one of this Program's Callables, with `count` arguments, checked against its parameters.
@@ -1176,12 +1197,11 @@ namespace fminus
 
         // Every range of the program's machine code, sorted by address, none overlapping another: each function the
         // program defines, each parallel region, FMinus's own, and the thunk of each Callable made so far. The
-        // program's code is linked now, on this thread, if no function has been looked up yet (as address() links
-        // it), so the list after compile() is the program's whole. Empty, with `errors` set, when its code does not
-        // link (CallResult's LinkError). The code stays where the list says while the Program lives (the JIT neither
-        // moves nor frees it), so a host takes the list once, after compile() and its callable()s, and a sampler reads
-        // it from any thread without a lock. It is the host's copy, made on each call: it allocates, off the audio
-        // thread.
+        // program's code is compiled and linked now, if no function has been looked up yet (as address() does), so the
+        // list after compile() is the program's whole. Empty, with `errors` set, when its code does not link
+        // (CallResult's LinkError). The code stays where the list says while the Program lives (the JIT neither moves
+        // nor frees it), so a host takes the list once, after compile() and its callable()s, and a sampler reads it
+        // from any thread without a lock. It is the host's copy, made on each call: it allocates, off the audio thread.
         std::vector<CodeRange> codeRanges(std::string& errors);
 
         // The range of `ranges` (codeRanges(), sorted by address) that holds `address`, a sampled program counter, or

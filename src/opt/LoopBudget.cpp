@@ -92,6 +92,7 @@
 #include "opt/LoopBudget.h"
 
 #include "opt/EarlyReturn.h"
+#include "opt/LongChains.h"
 #include "opt/StackGuard.h"
 #include "runtime/Runtime.h"
 
@@ -350,8 +351,13 @@ namespace fminus::opt
             // before it starts too: a loop up to an end below its start stops there, not once it has written its way
             // through memory. IR written by hand whose integer arithmetic is nsw is charged the count it is assumed to
             // have.
+            //
+            // A function with a chain of values too long for LLVM (opt/LongChains.h) is not asked for counts:
+            // ScalarEvolution goes down the chain that a loop's end is computed from by recursion, and may run out of
+            // the compiler's stack. Its loops all count a branch back at a time, as at -O0.
             void plan()
             {
+                const bool asks = !leftAlone(function_);
                 llvm::DominatorTree tree(function_);
                 llvm::LoopInfo loops(tree);
                 for (llvm::Loop* loop : loops.getLoopsInPreorder())
@@ -384,7 +390,7 @@ namespace fminus::opt
                     work.append(cycle->children().begin(), cycle->children().end());
                     llvm::BasicBlock* header = cycle->getHeader();
                     llvm::Loop* loop = cycle->isReducible() ? loops.getLoopFor(header) : nullptr;
-                    if (loop != nullptr && loop->getHeader() == header)
+                    if (asks && loop != nullptr && loop->getHeader() == header)
                     {
                         if (llvm::Value* count = countOf(*loop, evolution, expander))
                         {

@@ -1,6 +1,8 @@
 // src/frontend/Ast.cpp
 #include "frontend/Ast.h"
 
+#include "support/DeepStack.h"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -471,7 +473,185 @@ namespace fminus::ast
                 text += "\n" + dump(item, indent + "  ");
             return text + ")";
         }
+
+        // How deep a node's part is, 0 for one it has not; and the deepest of several.
+        int depthOf(const ExprPtr& expr)
+        {
+            return expr ? expr->depth : 0;
+        }
+        int depthOf(const std::vector<ExprPtr>& exprs)
+        {
+            int depth = 0;
+            for (const ExprPtr& expr : exprs)
+                depth = std::max(depth, depthOf(expr));
+            return depth;
+        }
+        int depthOf(const JsonValue& value)   // in brackets, so at most 256 deep
+        {
+            int depth = depthOf(value.value);
+            for (const JsonValue& element : value.elements)
+                depth = std::max(depth, 1 + depthOf(element));
+            return depth;
+        }
+
+        template <typename... Parts>
+        int deepest(const Parts&... parts)
+        {
+            return std::max({0, depthOf(parts)...});
+        }
+
+        // A statement's levels and its loops' (Stmt::depth, Stmt::loops), or those of the statements in one, the most
+        // of each.
+        struct Levels
+        {
+            int depth = 0;
+            int loops = 0;
+
+            void add(const Stmt& stmt)
+            {
+                depth = std::max(depth, stmt.depth);
+                loops = std::max(loops, stmt.loops);
+            }
+            void add(const StmtPtr& stmt)
+            {
+                if (stmt)
+                    add(*stmt);
+            }
+            void add(const std::vector<Stmt>& stmts)
+            {
+                for (const Stmt& stmt : stmts)
+                    add(stmt);
+            }
+        };
+
+        template <typename... Parts>
+        Levels most(const Parts&... parts)
+        {
+            Levels levels;
+            (levels.add(parts), ...);
+            return levels;
+        }
+
+        // Those of the statements in `node`; a loop's counts itself.
+        Levels levelsIn(const Stmt::Node& node)
+        {
+            const auto loop = [](const StmtPtr& body) {
+                Levels levels = most(body);
+                ++levels.loops;
+                return levels;
+            };
+            return std::visit(Overloaded{
+                                  [](const DeclStmt&) { return Levels{}; },
+                                  [](const ExprStmt&) { return Levels{}; },
+                                  [](const ReturnStmt&) { return Levels{}; },
+                                  [](const BlockStmt& block) { return most(block.items); },
+                                  [](const EmptyStmt&) { return Levels{}; },
+                                  [](const IfStmt& branch) { return most(branch.thenBranch, branch.elseBranch); },
+                                  [&](const WhileStmt& statement) { return loop(statement.body); },
+                                  [&](const ForStmt& statement) { return loop(statement.body); },
+                                  [](const BreakStmt&) { return Levels{}; },
+                                  [](const ContinueStmt&) { return Levels{}; },
+                                  [](const SwitchStmt& branch) { return most(branch.body); },
+                                  [](const CaseStmt& label) { return most(label.body); },
+                                  [](const DefaultStmt& label) { return most(label.body); },
+                                  [](const EnumStmt&) { return Levels{}; },
+                                  [&](const ParallelForStmt& statement) { return loop(statement.body); },
+                                  [](const ParallelBlockStmt& block) { return most(block.tasks); },
+                                  [](const DeferStmt& deferred) { return most(deferred.body); },
+                                  [&](const ServeStmt& serve) {   // a loop over the requests that wait
+                                      Levels levels;
+                                      for (const Route& route : serve.routes)
+                                          levels.add(route.body);
+                                      ++levels.loops;
+                                      return levels;
+                                  },
+                                  [](const ReplyStmt&) { return Levels{}; },
+                                  [](const WhenStmt& when) { return most(when.body); },
+                                  [](const WithinStmt& within) { return most(within.body); },
+                              },
+                              node);
+        }
+
+        // Destroys `node`, and the nodes it owns: at most kInside calls deep, past which a node waits on a list, linked
+        // through the nodes, that the outermost call empties.
+        template <typename Node>
+        void release(Node* node) noexcept
+        {
+            constexpr int kInside = 32;
+            thread_local int inside = 0;
+            thread_local Node* waiting = nullptr;
+            if (inside == kInside)
+            {
+                node->next = waiting;
+                waiting = node;
+                return;
+            }
+            ++inside;
+            delete node;
+            while (inside == 1 && waiting != nullptr)
+                delete std::exchange(waiting, waiting->next);
+            --inside;
+        }
+
+        [[noreturn]] void tooDeep(SourceLocation location, const std::string& what, int most)
+        {
+            throw TooDeep{location, what + " nested too deeply: more than " + std::to_string(most) + " levels"};
+        }
     } // namespace
+
+    void Release::operator()(Expr* expr) const noexcept
+    {
+        release(expr);
+    }
+
+    void Release::operator()(Stmt* stmt) const noexcept
+    {
+        release(stmt);
+    }
+
+    ExprPtr measured(ExprPtr expr)
+    {
+        expr->depth = 1
+                      + std::visit(Overloaded{
+                                       [](const NumberExpr&) { return 0; },
+                                       [](const VariableExpr&) { return 0; },
+                                       [](const BoolExpr&) { return 0; },
+                                       [](const UnaryExpr& unary) { return deepest(unary.operand); },
+                                       [](const BinaryExpr& binary) { return deepest(binary.lhs, binary.rhs); },
+                                       [](const LogicalExpr& logical) { return deepest(logical.lhs, logical.rhs); },
+                                       [](const CallExpr& call) { return deepest(call.args); },
+                                       [](const AssignExpr& assign) { return deepest(assign.target, assign.value); },
+                                       [](const ConditionalExpr& conditional) {
+                                           return deepest(conditional.condition, conditional.thenValue,
+                                                          conditional.elseValue);
+                                       },
+                                       [](const ConstructExpr& construct) { return deepest(construct.args); },
+                                       [](const MemberExpr& member) { return deepest(member.base); },
+                                       [](const MethodCallExpr& call) { return deepest(call.object, call.args); },
+                                       [](const ThisExpr&) { return 0; },
+                                       [](const IncrementExpr& increment) { return deepest(increment.target); },
+                                       [](const CastExpr& cast) { return deepest(cast.operand); },
+                                       [](const IndexExpr& index) { return deepest(index.base, index.index); },
+                                       [](const SizeofExpr& size) { return deepest(size.size, size.rowSize); },
+                                       [](const StringExpr&) { return 0; },
+                                       [](const JsonExpr& json) { return deepest(json.value); },
+                                   },
+                                   expr->node);
+        if (expr->depth > kMaxDepth)
+            tooDeep(expr->location, "expression", kMaxDepth);
+        return expr;
+    }
+
+    Stmt::Stmt(SourceLocation at, Node statement) : location(at), node(std::move(statement))
+    {
+        const Levels levels = levelsIn(node);
+        depth = 1 + levels.depth;
+        loops = levels.loops;
+        if (loops > kMaxLoops)
+            tooDeep(location, "loops", kMaxLoops);
+        if (depth > kMaxDepth)
+            tooDeep(location, "statement", kMaxDepth);
+    }
 
     std::optional<double> attributeNumber(std::string spelling)
     {
@@ -598,7 +778,7 @@ namespace fminus::ast
         return std::string("struct fminus_") + handleName(handle);
     }
 
-    std::string dump(const Program& program)
+    static std::string text(const Program& program)
     {
         // A module as its enumerations and its fields, in order: (module OnePole (field float y) (field float k)).
         // Its methods follow it, as the functions they are: (method float OnePole::tick ((float x)) ...), without the
@@ -675,5 +855,10 @@ namespace fminus::ast
             text += ")\n";
         }
         return text + modulesAt(program.functions.size());
+    }
+
+    std::string dump(const Program& program)
+    {
+        return onDeepStack([&] { return text(program); });   // it recurses with the tree
     }
 } // namespace fminus::ast

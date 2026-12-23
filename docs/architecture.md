@@ -36,7 +36,7 @@ src/                    the fminus library: every .cpp is a source, every gramma
   support/              integration helpers that came with the skeleton: LLVMInit, HostTarget (the host's
                         TargetMachine and the O0-O3 pipeline, with FMinus's passes, and the vector math library in
                         the fast math mode), JitRuntime (the runtime, defined in an LLJIT), Aot (object and
-                        assembly files, linked executables)
+                        assembly files, linked executables); and DeepStack (the stack that what recurses runs on)
   runtime/              the FMinus runtime: its own library, libfminus_runtime.a, with no LLVM in it; the C
                         functions generated code calls, listed in RuntimeSymbols.def (a placeholder ABI version,
                         an executable's command line and result, the heap, the FFT, Fft.cpp, on PFFFT's objects,
@@ -70,7 +70,8 @@ src/                    the fminus library: every .cpp is a source, every gramma
                         ZeroInitElision (a local's zeroing, removed where nothing reads it), MathKernels (the
                         math builtins' kernels, inline), BoundsCheck (a failed bounds check made a return) and
                         LoopBudget (runaway-loop protection), with StackGuard, which stops a call before its stack
-                        runs out, and EarlyReturn, what the last two passes share
+                        runs out, and EarlyReturn, what the last two passes share; and LongChains (no pass: what
+                        keeps LLVM's from recursing too deep)
   web/                  the web library (FMINUS_WEB; docs/web.md): its own library, libfminus_web.a, with no LLVM in
                         it: the C functions the http_ builtins call (Web.h, WebSymbols.def), one I/O thread on
                         libcurl's multi interface, the host's policy (Policy.cpp: the patterns, the URL rules, the
@@ -138,7 +139,8 @@ python/                 the Python package, `import fminus` (FMINUS_BUILD_PYTHON
                         (compile, load); tests/ (unittest) and examples/
 tests/
   unit/                 your Catch2 tests
-  library/              the public API as a host uses it: in C++17, against FMinus::FMinus alone
+  library/              the public API as a host uses it: in C++17, against FMinus::FMinus alone (loader/ is a
+                        library that one of its tests loads, on Linux)
   smoke/                the toolchain's checks: LLJIT + O3 on the host, Bison + Flex (smoke/calc/)
   lit/                  lit + FileCheck tests (*.test, *.fm, *.ll); lit/circuit/ the circuit compiler's
 editors/vscode/         a VSCode extension: syntax highlighting for .fm files (its README installs it)
@@ -211,6 +213,78 @@ yet), but the code generator carries on after each error with a placeholder valu
 lists everything wrong with a program that parses, each mistake once. `fminus` prints a compiled program's warnings
 and goes on; `Program::warnings()` gives them to a host, and a failed compile's `errors` has them among its errors.
 
+## How deep a program may be: `support/DeepStack.h`
+
+The code generator, `dump()`, LLVM's passes and its instruction selection walk a program by recursion. The thread that
+compiles is the host's, whose stack may be 512 KB (a thread's of macOS's) or 1 MB (Windows' first), and a stack overrun
+is no error a compiler can report: it ends the process. 512 KB hold a sum of 730 terms, a chain of 390 `?:`, or about
+700 statements that each compute the next one's index, and Linux's 8 MB a sum of 11,000 terms. So:
+
+- **What recurses runs on a stack made for it.** `onDeepStack(work)` calls `work` on a thread of its own, whose stack
+  is 256 MB of address space (it takes the memory it touches, about 50 KB for most programs), waits, and gives its
+  result, or throws what it threw. The thread takes its caller's floating-point mode, locale and priority; one inside
+  another is where it is. `ir::lower`, `ast::dump`, `optimiseModule`, `aot::emitFile` and the JIT's code generation
+  call it themselves, so none of their callers need to know, and a stage added beside them that recurses calls it too.
+  It costs 0.1 ms or so each time, three times for a program compiled and looked up.
+- **In a process that locks its memory** (`mlockall` with `MCL_FUTURE`, as a real-time audio host does) Linux reads in
+  every page of a mapping that may be written, as it is made: 256 MB and some 100 ms for a stack that `pthread_create`
+  maps. So on Linux FMinus maps it, with no access, unlocks it, and only then lets it be written: it stays the size of
+  what is touched.
+- **In a process whose address space is limited** (`ulimit -v`, `RLIMIT_AS`; Linux) the stack takes a quarter of what is
+  left at most: 256 MB where 1 GB is, 64 MB where 256 MB is, and below that the compiler runs on the caller's. LLVM
+  ends the process when it is refused memory, so the memory every compile needs comes before the depth few do.
+- **What does not recurse stays on the caller's thread**: the parser, whose stack Bison keeps on the heap, and with it
+  the host's `#include` resolver, which may expect its own thread; the JIT's linker, which asks the dynamic loader for
+  the process's symbols, whose lock the caller may hold (a static object of a library, made as the library loads:
+  another thread's `dlsym` would wait for it, and the caller for that thread); and the destruction of a tree
+  (`ast::Release`: 32 calls deep, and the rest from a list).
+- **A tree has an end.** `ast::kMaxDepth`, 16384 levels of an expression, and as many of statements in statements, for
+  what nests without brackets: a chain of operators, `?:`, an assignment's targets, prefix operators and casts, else
+  ifs. `makeExpr` and `Stmt`'s constructor work out each node's depth from its parts' and throw `ast::TooDeep`, which
+  `frontend::parse` reports where the node is. The parser's own stack is bounded too (`nextWithin`, `Parser.y`), as a
+  run of prefix operators makes no node until its end. Brackets nest 256 deep, each kind, clang's limit and its words
+  (`nest`, `Lexer.l`), and loops 256 deep (`ast::kMaxLoops`), as LLVM's time grows with the cube of their nesting: 0.3 s
+  at 100, 35 s at 400.
+- **What a level takes**, measured on x86-64 (LLVM 23; the same from `-O0` to `-O3`, as the code generator's frames are
+  the largest): 0.75 KB for an operator, 1.4 KB for a `?:` or a cast, 2.2 KB for a subscript in a subscript or a
+  `p->next->next`, 0.7 KB for an else if, 1.3 KB for a label's statement or a deferred one. The deepest tree, 16384
+  levels of statements over 16384 of an expression, so takes under 60 MB of the 256, which leaves room for other
+  machines' frames and a sanitizer's.
+- **A flat program can be deep to LLVM**: `y = y * 3 + n;` 3000 times is a chain of 6000 values, and InstCombine asks of
+  its end whether the whole of it could be computed in 64 bits, 160 bytes a step. Other passes follow chains of their
+  own: JumpThreading one of conditions (`b = b || x > y;`, 0.5 KB, the most measured), Reassociate a sum it negates,
+  CodeGenPrepare one it moves a sign extension up, loop strength reduction a loop's, and dead store elimination one of
+  blocks, a row of `if`s (0.3 KB each). The text need not be long: 28500 calls of a function of 60 operations, each
+  inlined, are 1.7 million steps in 285 KB, more than 256 MB holds, and InstCombine comes to them within seconds.
+- **So a chain has an end too, but no error**, as such a program works. `opt/LongChains.h` counts a function's longest
+  in the pipeline, and leaves a function with one of more than 65536 steps (`opt::kMostSteps`; 32 MB, half of the
+  smaller stack) as it is from there on: marked `optnone` and `"fminus-long-chain"`, which `--emit ll` shows, and its
+  module's code generated as at `-O0`. It gives the same results, more slowly, and it compiles sooner: LLVM took 50 s
+  over 80,000 steps and now takes 2 s, and the 285 KB above take 17 s (all on a busy machine). FMinus's own passes that
+  LLVM may not skip run on such a function too, and the loop budget's asks ScalarEvolution nothing of it, which goes
+  down the chain a loop's end is worked out by.
+- **And such a program's code may not take the stack instead**, the calling thread's this time. `-O0`'s code gives each
+  value that a later block or a call finds alive, and each array of an inlined callee, a place of its own, where
+  optimised code has them share a few: 13,200 inlined calls of a function of five `if`s took a frame of 516 KB, and a
+  thread may have 512. So the code generator measures each frame of a program with such a function (`PlainCode`, by
+  LLVM's `warn-stack-size`), and one of more than 64 KB beside the function's own arrays (`opt::kMostFrame`) is an
+  error, the JIT's look-up's and `emitFile`'s: "'f' needs 516 KB of stack: the program is not optimised, as 'f' has a
+  chain of more than 65536 steps, each from the one before". (At `-O0` from the start, where nothing is inlined and
+  each local has one place, the same program's frames take under 1 KB.)
+
+Three more limits keep a few lines from multiplying into more than a machine has:
+
+- A type holds 2^40 bytes at most (`kMaxTypeBytes`, `Lowering.h`), so that no size wraps.
+- A deferred statement is lowered at each exit of its block, so defers inside defers, each block with several exits,
+  multiply: three exits each, eight deep, are 6561 copies of the innermost, whose loops keep LLVM for half a minute, and
+  nine deep for more than a quarter of an hour. `Lowering::DeferCopies` counts what a function's copies hold: 2^20
+  statements and expressions at most (`kMaxDeferNodes`), for the memory they take, and 2048 loops (`kMaxDeferLoops`),
+  each counted once for every deferred statement around it that is a copy, for LLVM's time. Copies in copies so take
+  LLVM two seconds or so. What does not nest is as slow as its code written out: 30 deferred statements before
+  2000 returns, 60,000 copies, take 11 s, and the most the first limit lets through about a minute.
+- A JSON table has a module's fields once for each place the module is, so modules of modules multiply: 2^20 words at
+  most (`kMostShapeWords`, `Shapes.cpp`).
+
 ## Scanning: `frontend/Lexer.l`
 
 Flex generates `Lexer.yy.cpp` and `Lexer.yy.hpp` into `build-*/src/generated/frontend/`. The tokens are C's.
@@ -266,7 +340,8 @@ Flex generates `Lexer.yy.cpp` and `Lexer.yy.hpp` into `build-*/src/generated/fro
 `Scanner.h` is the glue between the scanner and the parser:
 
 - the scanner's function is declared under a name of its own, `nextToken`, and Flex defines it through `YY_DECL`;
-- the `yylex` that the parser calls is an inline function that forwards to it.
+- the `yylex` that the parser calls is an inline function that forwards to it (through `Parser.y`'s macro of that name,
+  which first looks at how much the parser has waiting).
 
 The indirection exists because the prefixed scanner `#define`s `yylex` to `fminuslex` inside its own files. A
 function actually named `yylex` would then be defined under one name and called under another.
@@ -357,6 +432,9 @@ on it without the code generator.
     `ReplyStmt`, `WhenStmt` (FMinus's `when (c) s`) and `WithinStmt` (FMinus's `within (ms) { ... }`: its
     milliseconds and a `BlockStmt`). An `IfStmt`'s and a `SwitchStmt`'s `init` are C2y's declarations in their head,
     none without.
+- **Depth.** Each node knows how many levels it has (`Expr::depth`, `Stmt::depth`, and `Stmt::loops`), worked out as
+  it is made, and no tree has more than `kMaxDepth` ("How deep a program may be", above). `ExprPtr`'s and `StmtPtr`'s
+  deleter, `Release`, destroys a tree of any depth without as many calls.
 - **Enumerations.** An `Enum` is a tag (or none) and its `Enumerator`s, a name and a value as written (or none). The
   program holds the top level's and the modules' in `Program::enums`, in source order, each with how many functions
   and modules come before it and the module it is in. A module's `Field` records how many of its module's
@@ -387,8 +465,8 @@ on it without the code generator.
   program holds its modules by `std::unique_ptr`, so a `Type` may point to one. A module's name is a type from its
   declaration on: the scanner returns it as `MODULE_NAME` (`ParseContext.h`), as a C compiler does a typedef's, so
   `OnePole* p;` is a declaration and `a * b;` a product.
-- **Ownership.** Children are owned: `ExprPtr = std::unique_ptr<Expr>`, and a `BlockStmt` holds a
-  `std::vector<Stmt>`. `Param`, `Function` (definition or prototype) and `Program` are aggregates of those.
+- **Ownership.** Children are owned: `ExprPtr = std::unique_ptr<Expr, Release>`, `StmtPtr` likewise, and a `BlockStmt`
+  holds a `std::vector<Stmt>`. `Param`, `Function` (definition or prototype) and `Program` are aggregates of those.
 - **Exhaustive walks.** Code that walks the tree uses `std::visit` with an `Overloaded{...}` set of lambdas and no
   catch-all. Enums (`UnaryOp`, `BinaryOp`, `AssignOp`, `IncrementOp`, `Kind`) are walked with `switch` and no
   `default:`; a switch over a type is a switch over `type.kind`. So adding a
@@ -706,7 +784,7 @@ C keeps the enumerated type, and `lowerSwitch` reads it for clang's `-Wswitch`, 
   Linux, RuntimeDyld on Windows), or with `Linker::RuntimeDyld` RuntimeDyld on any, for the tests of `code()`.
 - **`add(module, context)`** sets the module up for the JIT's target and hands it over, with the `LLVMContext` it
   lives in, as a `ThreadSafeModule`. Nothing is compiled yet.
-- **`lookup(name)`** compiles what the symbol needs, on the calling thread, and returns its address. The caller casts
+- **`lookup(name)`** compiles what the symbol needs, while the caller waits, and returns its address. The caller casts
   the address to a function pointer (`address.toPtr<float (*)(float)>()`).
 - **Symbol resolution.** JIT'd code finds the FMinus runtime's functions by address (`defineRuntimeSymbols`), the
   math builtins' among them in the vector and libm modes, and process symbols through LLJIT's default process-symbol

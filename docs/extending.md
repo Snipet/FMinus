@@ -1056,7 +1056,7 @@ builds the pipeline. `src/opt/Passes.cpp` registers FMinus's passes, and `optimi
 
 ```cpp
 // src/support/HostTarget.cpp, in optimiseModule
-        llvm::PassBuilder passes(&machine, tuning);
+        llvm::PassBuilder passes(&machine, tuning, std::nullopt, &callbacks);
         opt::registerPasses(passes);
 ```
 
@@ -4969,6 +4969,11 @@ bitwise ones too), casts and `?:`, an `int` or a `bool`, from 1 to 2^30. Its err
 - negative: "'buf' declared as an array with a negative size"; an overflow, recipe 27's "overflow in expression";
 - 0, a GNU extension in C: "zero size arrays are not allowed"; over 2^30: "array is too large: FMinus's arrays have at
   most 2^30 elements" (both FMinus's, as before);
+- too many bytes for its elements' size, 2^40 (`kMaxTypeBytes`): "array is too large: FMinus's types hold at most 2^40
+  bytes, and this one has 1073741824 elements of 17179869184", clang's words with FMinus's limit. `layOut` adds up a
+  module's fields as it lays them out, and reports the one that takes it past ("module 'N' is too large: ..."). So no
+  size of a program's wraps its 64 bits, however modules and arrays nest, and what a host reads in
+  `Program::Module::size` is what the code indexes;
 - `[]` without a list: "definition of variable with array type needs an explicit size or an initializer", and in a
   module "field has incomplete type 'float[]'" (C's flexible array member is not FMinus's).
 
@@ -5228,7 +5233,9 @@ invariant, of at most 64 bits and 12 terms, with no recurrence of an outer loop 
 = 0; j < i; ++j)`, whose count changes every outer iteration, would make the expander add an induction variable to the
 outer loop), and safe to compute where the loop starts (no division by what may be zero). Any other counts a branch
 back at a time, and so does every loop at `-O0`, whose counters live in memory where ScalarEvolution cannot follow
-them. A loop the pass charged runs all of its iterations or none: the charge fails before the first.
+them, and every loop of a function with a chain of values too long for the optimiser (`opt/LongChains.h`), which
+ScalarEvolution would follow by recursion past the end of the compiler's stack. A loop the pass charged runs all of its
+iterations or none: the charge fails before the first.
 
 Why charge it rather than count. The first version counted every loop at its branches back, and paid for it where it
 hurts, in the inner loops: a synth's loop over its eight voices, a sample at a time (`examples/voices/`), took 9% longer
@@ -10683,8 +10690,8 @@ at the next `;`, so one run reports several syntax errors. `tests/smoke/calc/Cal
 source in an AOT executable. Every node already carries a `SourceLocation`. For JIT'd code, ORC can register debug
 objects with the debugger (`llvm::orc::enableDebuggerSupport`).
 
-**Compile time.** The JIT compiles on the thread that looks a symbol up, and a plugin needs that to be fast and
-predictable. Measure the time from `parse` to `lookup` for real programs. The levers are the optimisation level,
+**Compile time.** The JIT compiles while the thread that looks a symbol up waits, and a plugin needs that to be fast
+and predictable. Measure the time from `parse` to `lookup` for real programs. The levers are the optimisation level,
 LLJIT's concurrent compilation, and caching objects between runs (`llvm::ObjectCache`). Knob versioning (recipe 16)
 is one more: a method it copies takes about twice as long to compile, and `knobVersions` caps it.
 

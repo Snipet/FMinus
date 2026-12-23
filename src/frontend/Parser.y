@@ -268,8 +268,26 @@
     #include <memory>
     #include <utility>
 
+    // The parser calls yylex where `yystack_` is what it has read and not reduced yet, on the heap: a run of prefix
+    // operators or of ?:'s, whose nodes are made from the last one back, so that no node is too deep before the whole
+    // run is read.
+    #define yylex(scanner) nextWithin(static_cast<std::size_t>(yystack_.size()), scanner)
+
     namespace
     {
+        // The next token, unless more symbols wait than the deepest tree leaves waiting: at most six for each of
+        // ast::kMaxDepth levels of statements (`if (c) s else`), four for each of as many of the expression in the
+        // innermost (`c ? a :`), and what its brackets, 256 of a kind, hold open.
+        fminus::frontend::Parser::symbol_type nextWithin(std::size_t waiting, yyscan_t scanner)
+        {
+            constexpr int kMost = fminus::ast::kMaxDepth;
+            fminus::frontend::Parser::symbol_type token = fminus::frontend::nextToken(scanner);
+            if (waiting > std::size_t{12} * kMost)
+                throw fminus::frontend::Parser::syntax_error(
+                    token.location, "nested too deeply: more than " + std::to_string(kMost) + " levels");
+            return token;
+        }
+
         fminus::SourceLocation at(const fminus::frontend::location& where)
         {
             return fminus::frontend::sourceLocation(where);
@@ -1140,12 +1158,13 @@ array_size
 statement
     : unlabeled                             { $$ = $1; }
     | label statement                       {
-                                                $$ = $1;
+                                                ast::Stmt labelled = $1;
                                                 ast::StmtPtr body = ast::own($2);
-                                                if (auto* label = std::get_if<ast::CaseStmt>(&$$.node))
+                                                if (auto* label = std::get_if<ast::CaseStmt>(&labelled.node))
                                                     label->body = std::move(body);
                                                 else
-                                                    std::get<ast::DefaultStmt>($$.node).body = std::move(body);
+                                                    std::get<ast::DefaultStmt>(labelled.node).body = std::move(body);
+                                                $$ = ast::Stmt{labelled.location, std::move(labelled.node)};
                                             }
     ;
 

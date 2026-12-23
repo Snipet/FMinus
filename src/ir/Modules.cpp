@@ -190,9 +190,10 @@ namespace fminus::ir::detail
     // refused when it has an initialiser or is const (nothing runs when a module is made, so it would only ever be 0),
     // when its type is incomplete (void, `float a[]`, or a module not yet laid out: its own, or a later one, by value)
     // or one FMinus cannot point to, and when another member has its name. A refused field takes a float's place, so
-    // the module's uses report no more errors. After the declared fields, a bool for each `when` in its methods, in
-    // source order: its state (Statements.cpp, lowerWhen), which no host is told of but the module's size counts. Then
-    // its methods' `this` is described (describeThis), which needs its size.
+    // the module's uses report no more errors; one that takes the module past kMaxTypeBytes keeps its type (sized() has
+    // seen that no array's size wraps). After the declared fields, a bool for each `when` in its methods, in source
+    // order: its state (Statements.cpp, lowerWhen), which no host is told of but the module's size counts. Then its
+    // methods' `this` is described (describeThis), which needs its size.
     void Lowering::layOut(const ast::Module& module, std::size_t& enums)
     {
         const std::size_t first = enums;
@@ -202,6 +203,18 @@ namespace fminus::ir::detail
                 declareEnum(program_->enums[enums]);
         };
         std::vector<llvm::Type*> elements;
+        std::uint64_t bytes = 0;   // what the fields so far take, as C lays them out
+        const auto place = [&](const ast::Field& field, llvm::Type* element) {
+            const llvm::DataLayout& layout = module_.getDataLayout();
+            const std::uint64_t before = bytes;
+            bytes = llvm::alignTo(bytes, layout.getABITypeAlign(element))
+                    + layout.getTypeAllocSize(element).getFixedValue();
+            if (before <= kMaxTypeBytes && bytes > kMaxTypeBytes)
+                error(field.location, "module " + quoted(module.name) + " is too large: FMinus's types hold at most "
+                                          "2^40 bytes, and " + quoted(field.name) + " takes this one to "
+                                          + std::to_string(bytes));
+            elements.push_back(element);
+        };
         std::unordered_set<std::string> names;
         for (const ast::Field& field : module.fields)
         {
@@ -213,8 +226,7 @@ namespace fminus::ir::detail
             {
                 checkAttributes(field, type, false, true);
                 checkParameter(module, field);
-                elements.push_back(
-                    llvm::StructType::get(module_.getContext(), {builder_.getPtrTy(), slotTypeOf(type)}));
+                place(field, llvm::StructType::get(module_.getContext(), {builder_.getPtrTy(), slotTypeOf(type)}));
                 continue;
             }
             if (field.hasInitializer)
@@ -257,8 +269,10 @@ namespace fminus::ir::detail
             }
             checkAttributes(field, type, diagnostics_.errors().size() != reported, true);
             fieldTypes_.insert_or_assign(&field, type);
-            elements.push_back(typeOf(type));
+            place(field, typeOf(type));
         }
+        if (bytes > kMaxTypeBytes)   // reported: what holds the module then says nothing of its size
+            std::ranges::fill(elements, builder_.getFloatTy());
         checkJsonNames(module);   // two fields under one JSON name (Shapes.cpp)
         declareEnums(std::numeric_limits<std::size_t>::max());
         for (const ast::Function& method : program_->functions)

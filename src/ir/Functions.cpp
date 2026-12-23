@@ -229,9 +229,18 @@ namespace fminus::ir::detail
 
         // The body is the function's outermost block: its defers run where it ends, and at each return.
         deferScopes_.clear();
+        deferCopies_ = {};
         openDefers();
         lowerStatements(function.body);
         closeDefers();
+        if (deferCopies_.tooMany)
+            error(*deferCopies_.tooMany, "too many copies of deferred statements in " + quoted(function.name)
+                                             + ": each exit of a block has its own, and these have "
+                                             + (deferCopies_.loops > kMaxDeferLoops
+                                                    ? "too many loops"
+                                                    : "more than " + std::to_string(kMaxDeferNodes)
+                                                          + " statements and expressions")
+                                             + " in all");
 
         if (!builder_.GetInsertBlock()->hasTerminator())
         {
