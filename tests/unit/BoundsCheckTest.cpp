@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -565,6 +566,76 @@ TEST_CASE("an index the optimiser proves within its array is no check", "[bounds
         const std::string ir = optimisedAt(whole, level);
         CHECK(ir.find("cmpxchg") == std::string::npos);
         CHECK(ir.find("bounds.unwind") == std::string::npos);
+    }
+}
+
+TEST_CASE("an index past the greatest int, wrapped to a negative one, fails its check at every level", "[bounds]")
+{
+    // The compare the program makes says the sum is below 8, and its parts are not negative: under nsw nothing is left
+    // to check.
+    for (int level = 0; level <= 3; ++level)
+    {
+        INFO("-O" << level);
+        const Checked checked = compileAt("module Line\n"
+                                          "{\n"
+                                          "    float line[8];\n"
+                                          "    float at(int i, int k)\n"
+                                          "    {\n"
+                                          "        if (i < 0 || k < 0)\n"
+                                          "            return -1;\n"
+                                          "        const int sum = i + k;\n"
+                                          "        if (sum < 8)\n"
+                                          "            return line[sum];\n"
+                                          "        return -2;\n"
+                                          "    }\n"
+                                          "};\n",
+                                          level);
+        std::array<float, 8> line{0, 1, 2, 3, 4, 5, 6, 7};
+        auto* at = lookup<float(void*, int, int)>(*checked.jit, "Line::at");
+        CHECK(at(line.data(), 3, 4) == 7.0f);
+        CHECK(at(line.data(), 4, 4) == -2.0f);
+        CHECK(checked.record().site == 0);
+        CHECK(at(line.data(), 1610612736, 1610612736) == 0.0f);
+        CHECK(checked.failed() == "test.fm:10:24: index -1073741824 out of bounds for 'line' of type 'float[8]'");
+    }
+}
+
+TEST_CASE("an index that an int holds is checked as what it wrapped to, and one written as a product as it is",
+          "[bounds]")
+{
+    // 1431655766 * 3 is 2^32 + 2, which an int has as 2. A sum of such products passes 64 bits, and fails its check.
+    for (int level = 0; level <= 3; ++level)
+    {
+        INFO("-O" << level);
+        const Checked checked = compileAt("float held(int a, int b)\n"
+                                          "{\n"
+                                          "    float t[8] = {0, 1, 2, 3, 4, 5, 6, 7};\n"
+                                          "    int h = a;\n"
+                                          "    return t[h *= b] + t[h = a * b];\n"
+                                          "}\n"
+                                          "float whole(int a, int b)\n"
+                                          "{\n"
+                                          "    float t[8] = {0, 1, 2, 3, 4, 5, 6, 7};\n"
+                                          "    return t[a * b];\n"
+                                          "}\n"
+                                          "float squares(int a, int b)\n"
+                                          "{\n"
+                                          "    float t[8] = {0, 1, 2, 3, 4, 5, 6, 7};\n"
+                                          "    return t[a * a + b * b];\n"
+                                          "}\n",
+                                          level);
+        CHECK(lookup<float(int, int)>(*checked.jit, "held")(1431655766, 3) == 4.0f);
+        CHECK(checked.failed().empty());
+        auto* whole = lookup<float(int, int)>(*checked.jit, "whole");
+        CHECK(whole(3, 2) == 6.0f);
+        CHECK(checked.failed().empty());
+        CHECK(whole(1431655766, 3) == 0.0f);
+        CHECK(checked.failed() == "test.fm:10:13: index 4294967298 out of bounds for 't' of type 'float[8]'");
+        checked.clear();
+        constexpr int least = std::numeric_limits<int>::min();
+        CHECK(lookup<float(int, int)>(*checked.jit, "squares")(least, least) == 0.0f);
+        CHECK(checked.failed()
+              == "test.fm:15:13: index -9223372036854775808 out of bounds for 't' of type 'float[8]'");
     }
 }
 

@@ -380,11 +380,13 @@ namespace fminus
             KeepIr keepIr = KeepIr::None;
             // The loop budget, runaway-loop protection: the code counts its loops' iterations and its recursive calls
             // against a budget the host sets before each call (setLoopBudget, below), and a call that runs out returns
-            // early, with a flag the host reads (loopBudgetExceeded). Off, the default, the code is as it was.
+            // early, with a flag the host reads (loopBudgetExceeded). An int that overflows then wraps, where C leaves
+            // it undefined. Off, the default, the code is as it was.
             bool loopBudget = false;
             // Bounds checks, for development builds: every access whose array the compiler can see is checked against
             // the array's extent, and a call whose check fails returns early, with the check recorded for the host
-            // (boundsViolation, below). Off, the default, the code is as it was, and as fast.
+            // (boundsViolation, below). An int that overflows wraps, as with the loop budget. Off, the default, the
+            // code is as it was, and as fast.
             bool boundsCheck = false;
             // The network the program may reach through http_get and http_post, and where its http_listen may listen
             // (WebPolicy, above): none, and nowhere, by default.
@@ -577,6 +579,14 @@ namespace fminus
         // depends on the optimised code: a vectorised loop counts once a vector of samples, and a loop the optimiser
         // unrolled or removed counts what it became.
         //
+        // So that the budget stops every loop there is, the optimiser may assume nothing of one that C leaves
+        // undefined: that it ends, or that its ints do not overflow. An int wraps in a program with the budget, and a
+        // loop that steps past its end (`for (int i = 7; i != 0; i -= 2)`) is counted as it runs. Most loops cost what
+        // they did. One whose index is a sum that an int holds first (`const int at = i + j; ... in[at]`), or that a
+        // function is handed, takes an instruction an iteration more, tens of percent in an inner loop as light as a
+        // FIR's (in[i + j] takes none), and so may one that steps by what is no constant; one that steps by a constant
+        // above 1 and leaves by its test alone still vectorises (recipe 29).
+        //
         // A call that ran out leaves the instance and what it wrote of the output as the optimised code had them when
         // it stopped, which need not be any point of the source: the optimiser keeps a module's field in a register
         // through a loop and stores it after the loop, sinks and merges stores, so some of the call's writes may be
@@ -597,12 +607,11 @@ namespace fminus
         // where their part starts, and write back what they have left as a minimum, so that what is left never goes up
         // during a call: each thread takes at most the budget, the region at most its thread count times it, and a
         // part that starts after one ran out stops at its first check. What is left after a region is the least any
-        // part left (the flag is what says one ran out). A loop that runs for ever only through undefined behaviour (an
-        // int that overflows past its end, which C lets the optimiser assume never happens) is charged the count the
-        // optimiser assumed. The program compiles with its machine code, as compile() returns (the first look-up of a
-        // function only finds it). Unlimited until the host sets it. Each of these is a relaxed atomic load or store,
-        // no allocation and no lock: the audio thread may call them. In a program compiled without the budget they
-        // read and write a budget nothing counts down, and loopBudgetExceeded() is false.
+        // part left (the flag is what says one ran out). The program compiles with its machine code, as compile()
+        // returns (the first look-up of a function only finds it). Unlimited until the host sets it. Each of these is a
+        // relaxed atomic load or store, no allocation and no lock: the audio thread may call them. In a program
+        // compiled without the budget they read and write a budget nothing counts down, and loopBudgetExceeded() is
+        // false.
         //
         // Sets the budget for the next call, `backEdges` branches back (a loop with a count is charged them all as it
         // starts; at 0 the first branch back stops the call; a negative budget is -1, which stops the call at its
@@ -656,8 +665,9 @@ namespace fminus
         // branch after each call of a function with checks that inlining leaves. The optimiser treats a failed check as
         // a trap until the last pass makes it a return, so a loop with one keeps a field it updates in memory, a store
         // each iteration (docs/extending.md, recipe 30, has the measurements), and a build with the checks computes
-        // what it would without them until a check fails. A build without them is the code it was. The program
-        // compiles with its machine code, as compile() returns (the first look-up of a function only finds it).
+        // what it would without them until a check fails. An int wraps in one, as with the loop budget and at the same
+        // cost, so that an index past the greatest int fails its check. A build without them is the code it was. The
+        // program compiles with its machine code, as compile() returns (the first look-up of a function only finds it).
         //
         // One record a Program, which every thread that runs it shares. While it holds a check, each function of the
         // program returns early as soon as a call it makes of a function with checks (or one that calls such a

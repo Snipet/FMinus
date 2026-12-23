@@ -83,7 +83,7 @@ namespace fminus::ir::detail
                     {
                         llvm::Value* value = convert(operand, type, expr.location, Use::Initializing);
                         if (type == ast::Type::Int)
-                            return Value{builder_.CreateNSWNeg(value), type};   // 0 - x, as clang's
+                            return Value{builder_.CreateNeg(value, "", !wraps_), type};   // 0 - x, as clang's
                         return Value{builder_.CreateFNeg(value), type};
                     }
                     case ast::UnaryOp::Plus:
@@ -151,6 +151,7 @@ namespace fminus::ir::detail
             },
             expr.node);
         value.failed = value.failed || diagnostics_.errors().size() != reported;
+        value.written = &expr;
         return value;
     }
 
@@ -318,8 +319,8 @@ namespace fminus::ir::detail
     // which with int the only integer type is the same. An operand that reported an error of its own (an undeclared
     // name, say: it lowers to a poison float) fails (Value), and the operator then says nothing more, so that error is
     // the only one, as clang's: `p + y`, `y & 1` and `x |= y` give a recovery() of the type they would likely have had
-    // (recovered), and report no "invalid operands". (A poison value alone is no test for this: (int)3e10f folds to
-    // one with no error.)
+    // (recovered), and report no "invalid operands". (A poison value alone is no test for this: in a constant of the
+    // top level (int)3e10f folds to one with no error.)
     Lowering::Value Lowering::binary(SourceLocation location, ast::BinaryOp op, Value lhs, Value rhs)
     {
         if (lhs.failed || rhs.failed)
@@ -364,14 +365,41 @@ namespace fminus::ir::detail
         return ast::Type::Float;
     }
 
+    namespace
+    {
+        // lhs / rhs, or lhs % rhs, on ints, toward zero as C has them, and defined where C leaves them undefined, with
+        // what arm64's instructions give: x / 0 is 0 and x % 0 is x, and the least int divided by -1 wraps to itself,
+        // with 0 left. (LLVM's sdiv and srem are undefined there, and x86-64's idiv traps, which would end the host.)
+        // For 0 and -1 the instruction divides by 1, so it never traps, with 0 left, and the quotient is lhs * rhs: 0,
+        // and -lhs wrapped. The tests are of the divisor alone, so a loop that does not change it makes them once. A
+        // constant divisor but 0 and -1, the usual one, is the plain instruction.
+        llvm::Value* divided(llvm::IRBuilderBase& builder, llvm::Value* lhs, llvm::Value* rhs, bool remainder)
+        {
+            const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+            if (constant != nullptr && !constant->isZero() && !constant->isMinusOne())
+                return remainder ? builder.CreateSRem(lhs, rhs) : builder.CreateSDiv(lhs, rhs);
+            llvm::Value* zero = builder.CreateICmpEQ(rhs, builder.getInt32(0), "div.zero");
+            llvm::Value* minusOne =
+                builder.CreateICmpEQ(rhs, llvm::Constant::getAllOnesValue(rhs->getType()), "div.minus");
+            llvm::Value* either = builder.CreateOr(zero, minusOne, "div.either");
+            llvm::Value* by = builder.CreateSelect(either, builder.getInt32(1), rhs, "div.by");
+            if (remainder)
+                return builder.CreateSelect(zero, lhs, builder.CreateSRem(lhs, by), "rem");
+            llvm::Value* product = builder.CreateMul(lhs, rhs, "div.product");
+            return builder.CreateSelect(either, product, builder.CreateSDiv(lhs, by), "div");
+        }
+    } // namespace
+
     // The operator's instruction in `type`. For int, C's: + - * carry nsw, as clang's do, since signed overflow is
-    // undefined (it is what lets LLVM widen a loop counter to 64 bits); / and % truncate toward zero, and dividing by
-    // 0 is undefined; the comparisons are signed. & | ^ are and, or and xor. A shift is defined for every operand, as
-    // OpenCL C defines it (where C leaves a count below 0 or from 32 on, and a left shift of a negative value or into
-    // the sign, undefined, and which LLVM would make poison): the count is its low five bits (n & 31, clang's
-    // shl.mask, which the shift instructions of arm64 and x86-64 apply themselves, so it costs nothing on a scalar),
-    // << is a shl without nsw or nuw, the bits shifted out lost, and >> is an ashr, the sign shifted in, as clang's
-    // is (C makes a negative value's implementation-defined). For floats and float vectors, IEEE's.
+    // undefined (it is what lets LLVM widen a loop counter to 64 bits), but not under the loop budget or bounds checks,
+    // where an int wraps (wraps_, Lowering.h); / and % truncate toward zero, and are defined for every operand
+    // (divided(), above), but in a constant of the top level, where dividing by 0 stays the error it is in C; the
+    // comparisons are signed. & | ^ are and, or and xor. A shift is defined for every operand, as OpenCL C defines it
+    // (where C leaves a count below 0 or from 32 on, and a left shift of a negative value or into the sign, undefined,
+    // and which LLVM would make poison): the count is its low five bits (n & 31, clang's shl.mask, which the shift
+    // instructions of arm64 and x86-64 apply themselves, so it costs nothing on a scalar), << is a shl without nsw or
+    // nuw, the bits shifted out lost, and >> is an ashr, the sign shifted in, as clang's is (C makes a negative value's
+    // implementation-defined). For floats and float vectors, IEEE's.
     llvm::Value* Lowering::arithmetic(ast::BinaryOp op, ast::Type type, llvm::Value* lhs, llvm::Value* rhs)
     {
         if (type == ast::Type::Int)
@@ -379,15 +407,15 @@ namespace fminus::ir::detail
             switch (op)
             {
             case ast::BinaryOp::Add:
-                return builder_.CreateNSWAdd(lhs, rhs);
+                return builder_.CreateAdd(lhs, rhs, "", false, !wraps_);
             case ast::BinaryOp::Subtract:
-                return builder_.CreateNSWSub(lhs, rhs);
+                return builder_.CreateSub(lhs, rhs, "", false, !wraps_);
             case ast::BinaryOp::Multiply:
-                return builder_.CreateNSWMul(lhs, rhs);
+                return builder_.CreateMul(lhs, rhs, "", false, !wraps_);
             case ast::BinaryOp::Divide:
-                return builder_.CreateSDiv(lhs, rhs);
+                return atTopLevel() ? builder_.CreateSDiv(lhs, rhs) : divided(builder_, lhs, rhs, false);
             case ast::BinaryOp::Remainder:
-                return builder_.CreateSRem(lhs, rhs);
+                return atTopLevel() ? builder_.CreateSRem(lhs, rhs) : divided(builder_, lhs, rhs, true);
             case ast::BinaryOp::Less:
                 return builder_.CreateICmpSLT(lhs, rhs, "cmp");
             case ast::BinaryOp::LessEqual:

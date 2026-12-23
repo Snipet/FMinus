@@ -51,7 +51,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <set>
 
 namespace fminus::ir::detail
@@ -820,8 +822,12 @@ namespace fminus::ir::detail
             if (last.type != ast::Type::Int && last.type != ast::Type::Bool && ast::isArithmetic(last.type))
                 error(test->rhs->location, "the end of a parallel for is an int, not " + quoted(ast::typeName(last.type)));
             end = convert(last, ast::Type::Int, test->rhs->location, Use::Initializing);
-            if (test->op == ast::BinaryOp::LessEqual)
-                end = builder_.CreateNSWAdd(end, builder_.getInt32(1), "end");
+            if (test->op == ast::BinaryOp::LessEqual)   // i <= end: to end + 1, or to the greatest int, which has none
+            {
+                llvm::Value* below = builder_.CreateICmpNE(
+                    end, builder_.getInt32(static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())));
+                end = builder_.CreateNSWAdd(end, builder_.CreateZExt(below, builder_.getInt32Ty()), "end");
+            }
         }
 
         beginRegion(location, true, checkParallelFor(loop, name));

@@ -8,6 +8,7 @@
 
 #include <array>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <map>
 #include <string>
@@ -179,7 +180,7 @@ TEST_CASE("a frozen parameter is a constant, compiled in: its slot is not read",
     CHECK(processed(*jit, amp, in) == std::array<float, 4>{0.1f * 1.0f, 0.1f * 2.0f, 0.1f * 3.0f, 0.1f * 4.0f});
     CHECK(lookup<int(Amp*)>(*jit, "Amp::modeOf")(&amp) == -2);   // C's conversion: toward 0
 
-    // An int's value past an int's range is its end; a bool frozen at 0 is false.
+    // An int's value past an int's range is its end, and a NaN 0; a bool frozen at 0 is false.
     auto ends = compile(kAmp, &errors, bound({{"Amp::mode", {Kind::Frozen, 1e12}}, {"Amp::on", {Kind::Frozen, 0}}}));
     REQUIRE(ends);
     amp.gain.value = 2.0f;
@@ -189,6 +190,9 @@ TEST_CASE("a frozen parameter is a constant, compiled in: its slot is not read",
     auto low = compile(kAmp, &errors, bound({{"Amp::mode", {Kind::Frozen, -1e12}}}));
     REQUIRE(low);
     CHECK(lookup<int(Amp*)>(*low, "Amp::modeOf")(&amp) == INT_MIN);
+    auto none = compile(kAmp, &errors, bound({{"Amp::mode", {Kind::Frozen, std::nan("")}}}));
+    REQUIRE(none);
+    CHECK(lookup<int(Amp*)>(*none, "Amp::modeOf")(&amp) == 0);
 }
 
 TEST_CASE("one instance runs under programs that bind its parameters differently", "[codegen][param]")
