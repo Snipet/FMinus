@@ -603,7 +603,7 @@ C keeps the enumerated type, and `lowerSwitch` reads it for clang's `-Wswitch`, 
   `cond.false` and `cond.end` for `?:`, `if.then`, `while.cond`, `for.inc`, `sw.bb`, `sw.default` and `sw.epilog`
   for a `switch`, LLVM's instruction, ... A `?:` with a vector condition is a `select` instead, lane by lane. A loop
   whose condition is not a constant expression carries clang's `llvm.loop.mustprogress` on its branches back, as C11
-  allows (recipe 19).
+  allows (recipe 19), but with the loop budget, which has to find the loop there (recipe 29).
 - **On an error**, the lowering reports it, in clang's words, and returns `llvm::PoisonValue`. The IR stays
   well-formed, the next error is still found, and the module is thrown away at the end: `lower` returns null when
   `diagnostics.hasErrors()`.

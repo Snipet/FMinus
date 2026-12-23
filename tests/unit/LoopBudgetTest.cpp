@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -90,6 +91,38 @@ TEST_CASE("a loop that never ends returns early with the flag set, at every leve
         CHECK(spin(-1.0f) == -1.0f);   // no branch back
         CHECK(budget.stopped == 0);
         CHECK(budget.left == 1000);
+    }
+}
+
+TEST_CASE("a loop the optimiser can prove endless stays one, which the budget stops, at every level", "[budget]")
+{
+    // Slips whose condition never changes, though it is no constant expression: what llvm.loop.mustprogress would let
+    // LLVM delete, with the function's return.
+    const std::array<std::pair<const char*, const char*>, 7> slips{{
+        {"no step", "int k = 0; float s = 0; while (k < 8) s = s + x; return s;"},
+        {"no step, a store", "float t[8]; int k = 0; while (k < 4) t[k] = x; return t[3];"},
+        {"a nested loop's", "float s = 0; for (int row = 0; row < 2; row) for (int col = 0; col < 3; ++col) s = s + x; "
+                            "return s;"},
+        {"the step unused", "float s = 0; for (int k = 0; k < 8; k + 1) s = s + x; return s;"},
+        {"the wrong way", "float s = 0; for (int k = 7; k >= 0; ++k) s = s + x; return s;"},
+        {"a flag", "bool done = false; float s = 0; while (!done) { s = s + x; done = false; } return s;"},
+        {"an empty body", "float s = x; while (s < 1) ; return s;"},
+    }};
+    for (const auto& [name, body] : slips)
+    {
+        for (int level = 0; level <= 3; ++level)
+        {
+            INFO(name << " -O" << level);
+            std::string errors;
+            auto jit = compileAt("float slip(float x) { " + std::string(body) + " }\n", level, true, &errors);
+            INFO(errors);
+            REQUIRE(jit);
+            fminus_rt_loop_budget_state& budget = budgetOf(*jit);
+            arm(budget, 100'000);
+            CHECK(lookup<float(float)>(*jit, "slip")(0.5f) == 0.0f);
+            CHECK(budget.stopped == 1);
+            CHECK(budget.left == -1);
+        }
     }
 }
 

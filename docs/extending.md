@@ -3366,6 +3366,10 @@ The rest of 6.8.5p6 needs no test: FMinus has no `volatile`, its only atomics ar
 method starts, and I/O happens in external functions, which LLVM takes to have any effect unless it knows them. No
 function is marked `mustprogress`, which C does not imply (C++ does).
 
+In a program compiled with the loop budget (recipe 29) `mustProgress` marks nothing. The budget's pass runs last, and a
+marked loop the optimiser proves endless, a `while (k < 8)` whose `++k` was forgotten, is gone by then: LLVM puts an
+`unreachable` in its place, and a call runs on into whatever code follows the function.
+
 So a loop with a non-constant condition that runs for ever without effects is undefined, as in C, and LLVM may delete a
 loop whose results go unused without proving that it ends. In `progress.fm`, the Collatz steps, which no one has proved
 end, are deleted at `-O2`, and the same body under `while (1)` is kept, an infinite loop:

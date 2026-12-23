@@ -1,14 +1,17 @@
 // src/ir/Statements.cpp: statements. Blocks, declarations and return, and C's control flow: if, while, for, switch and
 // its labels, break and continue, in blocks named as clang names them (if.then, while.cond, for.inc, sw.bb, ...). A
-// loop whose condition is not a constant expression must make progress, as in C11 (llvm.loop.mustprogress). And
+// loop whose condition is not a constant expression must make progress, as in C11 (llvm.loop.mustprogress), but in a
+// program compiled with the loop budget, where any may run for ever. And
 // TS 25755's defer, a rewrite as the program is compiled: each exit of a block lowers the deferred statements of the
 // blocks it leaves, where it leaves them.
 #include "ir/Lowering.h"
+#include "opt/LoopBudget.h"
 
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
+#include <llvm/IR/Module.h>
 
 #include <algorithm>
 #include <tuple>
@@ -104,8 +107,15 @@ namespace fminus::ir::detail
     // ends. (FMinus has no volatile objects; its atomics are knob reads, once a call, and I/O is in external
     // functions, which LLVM assumes may make progress.) A loop with a constant condition, `for (;;)` or
     // `while (1)`, may run for ever, as in C; and no function is marked mustprogress, which C does not imply.
+    //
+    // Compiled with the loop budget (opt/LoopBudget.h), no loop says so. A loop that never ends is what the budget is
+    // there to stop, and the pass that counts runs once the optimiser is done: by then a loop it had proved endless,
+    // `while (k < 8) sum += x;` with its ++k forgotten, would be gone, an `unreachable` in its place, and a call would
+    // run on into whatever code follows the function.
     void mustProgress(llvm::BasicBlock* header, const llvm::Instruction* entry)
     {
+        if (header->getModule()->getModuleFlag(opt::kLoopBudgetFlag) != nullptr)
+            return;
         llvm::LLVMContext& context = header->getContext();
         llvm::Metadata* operands[] = {
             nullptr, llvm::MDNode::get(context, llvm::MDString::get(context, "llvm.loop.mustprogress"))};
