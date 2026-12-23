@@ -1056,7 +1056,7 @@ builds the pipeline. `src/opt/Passes.cpp` registers FMinus's passes, and `optimi
 
 ```cpp
 // src/support/HostTarget.cpp, in optimiseModule
-        llvm::PassBuilder passes(&machine, tuning);
+        llvm::PassBuilder passes(&machine, tuning, std::nullopt, &callbacks);
         opt::registerPasses(passes);
 ```
 

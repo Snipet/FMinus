@@ -69,7 +69,8 @@ src/                    the fminus library: every .cpp is a source, every gramma
   opt/                  FMinus's own LLVM passes: KnobVersioning (a method's copies for its knobs' values),
                         ZeroInitElision (a local's zeroing, removed where nothing reads it), MathKernels (the
                         math builtins' kernels, inline), BoundsCheck (a failed bounds check made a return) and
-                        LoopBudget (runaway-loop protection), with EarlyReturn, what the last two share
+                        LoopBudget (runaway-loop protection), with EarlyReturn, what the last two share;
+                        and LongChains (no pass: what keeps LLVM's from recursing too deep)
   web/                  the web library (FMINUS_WEB; docs/web.md): its own library, libfminus_web.a, with no LLVM in
                         it: the C functions the http_ builtins call (Web.h, WebSymbols.def), one I/O thread on
                         libcurl's multi interface, the host's policy (Policy.cpp: the patterns, the URL rules, the
@@ -246,10 +247,16 @@ is no error a compiler can report: it ends the process. 512 KB hold a sum of 730
   levels of statements over 16384 of an expression, so takes under 60 MB of the 256, which leaves room for other
   machines' frames and a sanitizer's.
 - **A flat program can be deep to LLVM**: `y = y * 3 + n;` 3000 times is a chain of 6000 values, and InstCombine asks of
-  its end whether the whole of it could be computed in 64 bits, up to 0.4 KB a step (`canEvaluateSExtd`; its like for
-  zero extension, 0.6 KB; VPlan's and dead store elimination's walks take less). No limit guards that, as such a
-  program works. The stack holds a chain of 400,000 to 700,000, whose compile, longer than linear in its length (30 s at
-  60,000), takes hours to reach its end.
+  its end whether the whole of it could be computed in 64 bits, 160 bytes a step. Other passes follow chains of their
+  own: JumpThreading one of conditions (`b = b || x > y;`, 0.5 KB, the most measured), Reassociate a sum it negates,
+  CodeGenPrepare one it moves a sign extension up, loop strength reduction a loop's, and dead store elimination one of
+  blocks, a row of `if`s (0.3 KB each). The text need not be long: 28500 calls of a function of 60 operations, each
+  inlined, are 1.7 million steps in 285 KB, more than 256 MB holds, and InstCombine comes to them within seconds.
+- **So a chain has an end too, but no error**, as such a program works. `opt/LongChains.h` counts a function's longest
+  in the pipeline, and leaves a function with one of more than 65536 steps (`opt::kMostSteps`; 32 MB, half of the
+  smaller stack) as it is from there on: marked `optnone` and `"fminus-long-chain"`, which `--emit ll` shows, and its
+  module's code generated as at `-O0`. It gives the same results, more slowly, and it compiles sooner: LLVM took 50 s
+  over 80,000 steps and now takes 2 s, and the 285 KB above take 17 s (all on a busy machine).
 
 Three more limits keep a few lines from multiplying into more than a machine has:
 

@@ -36,7 +36,7 @@ namespace fminus::detail
         thread_local bool deep = false;   // this thread is runOnDeepStack's, or runs its work for want of one
 
         // The stacks asked for, in order, until the system gives a thread: the second for a process whose address space
-        // is limited (ulimit -v), and still enough for the deepest syntax tree.
+        // is limited (ulimit -v), and still enough for the deepest syntax tree and the longest chain of values.
         constexpr std::size_t kStacks[] = {kDeepStackBytes, kDeepStackBytes / 4};
 
         // The thread's floating-point control register: FPCR on arm64, MXCSR on x86-64.

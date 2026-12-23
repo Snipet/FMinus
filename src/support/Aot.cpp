@@ -7,6 +7,7 @@
 #include "fminus/Config.h"   // FMINUS_HAS_WEB
 #include "ir/CodeGen.h"       // ir::kWebContextSymbol, ir::kFilesContextSymbol
 #include "opt/BoundsCheck.h"
+#include "opt/LongChains.h"
 #include "opt/LoopBudget.h"
 #include "support/DeepStack.h"
 
@@ -53,6 +54,7 @@ namespace fminus::aot
             if (!file.supportsSeeking())
                 out = &buffer.emplace(file);
 
+            const opt::PlainCode level(module, machine);
             llvm::legacy::PassManager passes;
             const llvm::CodeGenFileType type =
                 kind == FileKind::Object ? llvm::CodeGenFileType::ObjectFile : llvm::CodeGenFileType::AssemblyFile;

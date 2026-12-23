@@ -1,7 +1,7 @@
 // src/support/DeepStack.h: the stack the compiler works on. The code generator, dump(), LLVM's passes and its
 // instruction selection walk a program by recursion: a few hundred bytes to two kilobytes of stack for each level of
-// its syntax tree (a sum of a thousand terms is a thousand levels deep), and up to 400 bytes for each step of a chain
-// of values, however flat the source that computes it (`y = y * 3 + n;` a thousand times over). The thread that
+// its syntax tree (a sum of a thousand terms is a thousand levels deep), and up to half a kilobyte for each step of a
+// chain of values, however flat the source that computes it (`y = y * 3 + n;` a thousand times over). The thread that
 // compiles is the host's, whose stack may be 512 KB (a thread of macOS's but its first) or 1 MB (Windows' first), and a
 // stack overrun is no error a compiler can report: it ends the process. So what recurses runs on a thread made for it,
 // whose stack is kDeepStackBytes, while the caller waits:
@@ -14,8 +14,8 @@
 // host's.
 //
 // What bounds the recursion: a syntax tree is at most ast::kMaxDepth levels deep (frontend/Ast.h), which take less than
-// a quarter of the stack (docs/architecture.md, "How deep a program may be", has the measurements); a chain of values
-// is as long as the program, and one that fills the stack, 400,000 operations or more, takes LLVM hours to come to.
+// a quarter of the stack; and a function with a chain of values longer than opt::kMostSteps, which would take an eighth
+// of it, is not optimised (opt/LongChains.h). docs/architecture.md, "How deep a program may be", has the measurements.
 //
 // No LLVM here: llvm::thread takes a stack size too, but ends the process when it cannot start a thread.
 #pragma once

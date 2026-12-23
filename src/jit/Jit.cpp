@@ -1,6 +1,7 @@
 // src/jit/Jit.cpp
 #include "jit/Jit.h"
 
+#include "opt/LongChains.h"
 #include "support/DeepStack.h"
 #include "support/HostTarget.h"
 #include "support/JitRuntime.h"
@@ -222,12 +223,20 @@ namespace fminus::jit
         class Compiler final : public llvm::orc::TMOwningSimpleCompiler
         {
         public:
-            using TMOwningSimpleCompiler::TMOwningSimpleCompiler;
+            // `machine` is the one `owned` holds, which the base class keeps to itself.
+            Compiler(std::unique_ptr<llvm::TargetMachine> owned, llvm::TargetMachine& machine)
+                : TMOwningSimpleCompiler(std::move(owned)), machine_(machine)
+            {
+            }
 
             llvm::Expected<CompileResult> operator()(llvm::Module& module) override
             {
+                const opt::PlainCode level(module, machine_);
                 return onDeepStack([&] { return TMOwningSimpleCompiler::operator()(module); });
             }
+
+        private:
+            llvm::TargetMachine& machine_;
         };
     } // namespace
 
@@ -250,7 +259,8 @@ namespace fminus::jit
                 auto targetMachine = target.createTargetMachine();
                 if (!targetMachine)
                     return targetMachine.takeError();
-                return std::make_unique<Compiler>(std::move(*targetMachine));
+                llvm::TargetMachine& machine = **targetMachine;
+                return std::make_unique<Compiler>(std::move(*targetMachine), machine);
             });
         if (linker == Linker::RuntimeDyld)   // as LLJIT makes Windows' (LLJIT::createObjectLinkingLayer)
             jitBuilder.setObjectLinkingLayerCreator(

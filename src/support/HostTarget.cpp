@@ -3,6 +3,7 @@
 
 #include "opt/BoundsCheck.h"
 #include "opt/KnobVersioning.h"
+#include "opt/LongChains.h"
 #include "opt/LoopBudget.h"
 #include "opt/MathKernels.h"
 #include "opt/ZeroInitElision.h"
@@ -16,6 +17,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/PassInstrumentation.h>
 #include <llvm/IR/SystemLibraries.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/CommandLine.h>
@@ -23,6 +25,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <optional>
 
 namespace fminus
 {
@@ -101,6 +104,7 @@ namespace fminus
     void optimiseModule(llvm::Module& module, llvm::TargetMachine& machine, llvm::OptimizationLevel level)
     {
         // Declared in this order so they are destroyed in the reverse one (they refer to each other).
+        llvm::PassInstrumentationCallbacks callbacks;
         llvm::LoopAnalysisManager loops;
         llvm::FunctionAnalysisManager functions;
         llvm::CGSCCAnalysisManager cgsccs;
@@ -110,7 +114,8 @@ namespace fminus
         tuning.LoopVectorization = true;
         tuning.SLPVectorization = true;
         raiseSlpThreshold();
-        llvm::PassBuilder passes(&machine, tuning);
+        opt::leaveLongChains(callbacks);   // functions some passes would recurse too deep in (opt/LongChains.h)
+        llvm::PassBuilder passes(&machine, tuning, std::nullopt, &callbacks);
 
         // A vector math library, in the fast math mode only (the module's kMathFlag; HostTarget.h). On Apple systems,
         // libsystem_m's _simd_sin_f4, _simd_exp_f4, ... (in libSystem, which every process and executable links

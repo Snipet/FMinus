@@ -4,13 +4,19 @@
 // passes and its instruction selection, runs on a stack of its own (support/DeepStack.h), and a tree is destroyed
 // without recursion. DeepProgramTest.cpp, in tests/library/, compiles on small stacks through the public API. What a
 // few lines of nesting could multiply without end has one too: a function's copies of its deferred statements
-// (kMaxDeferNodes, kMaxDeferLoops), and a JSON table's words.
+// (kMaxDeferNodes, kMaxDeferLoops), and a JSON table's words. And a flat program that computes one value from the last
+// more often than LLVM's passes have stack for is left as it is there (opt/LongChains.h).
 #include "Compile.h"
 
 #include "fminus/Config.h"   // FMINUS_HAS_JSON
+#include "opt/LongChains.h"
 #include "support/DeepStack.h"
+#include "support/HostTarget.h"
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <llvm/IR/Function.h>
+#include <llvm/Target/TargetMachine.h>
 
 #include <cfenv>
 #include <cstddef>
@@ -262,6 +268,85 @@ TEST_CASE("a table of a module's fields has an end", "[nesting][json]")
              "wherever one is, make a table of more than 2^20 words, the most it may have\n");
 }
 #endif
+
+TEST_CASE("a function with a chain longer than LLVM's passes have stack for is left as it is", "[nesting]")
+{
+    // InstCombine asks of an index whether the whole chain it is computed by could be in 64 bits, 160 bytes of stack a
+    // step: 1.7 million steps overran 256 MB within seconds. The chain may be one no line of the source shows, calls of
+    // a function of 60 operations; and one of blocks, each run only after the one before.
+    const int statements = static_cast<int>(fminus::opt::kMostSteps) / 2 + 100;   // two steps each
+    const std::string source =
+        "float chain(const float* a, int i, int n) { " + repeated(statements, "i = i * 3 + n;\n")
+        + "return a[i & 65535]; }\n"
+          "int sixty(int i, int n) { " + repeated(30, "i = (i ^ n) * 3; ") + "return i; }\n"
+          "float calls(const float* a, int i, int n) { " + repeated(statements / 30, "i = sixty(i, n);\n")
+        + "return a[i & 65535]; }\n"
+          "float loop(const float* a, int i, int n) { for (int k = 0; k < n; ++k) { "
+        + repeated(statements, "i = i * 3 + n;\n") + "} return a[i & 65535]; }\n"
+          "void next(int k);\n"
+          "void blocks(float x) { " + repeated(2 * statements, [](int k) {
+              const std::string at = std::to_string(k);
+              return "if (x > " + at + ".0f) next(" + at + ");\n";
+          }) + "}\n"
+          "float ordinary(const float* a, int i, int n) { " + repeated(100, "i = i * 3 + n;\n")
+        + "return a[i & 65535]; }\n"
+          // As many instructions, in chains of three.
+          "void wide(int* a, int n) { " + repeated(20, "defer a[0] += n; ") + repeated(1200, "if (*a == n) return; ")
+        + "}\n";
+    fminus::Diagnostics diagnostics("test.fm");
+    const auto program = fminus::frontend::parse(source, diagnostics);
+    REQUIRE(program);
+    llvm::LLVMContext context;
+    const std::unique_ptr<llvm::Module> module = fminus::ir::lower(*program, context, diagnostics, {});
+    INFO(diagnostics.format());
+    REQUIRE(module);
+    REQUIRE(module->getFunction("wide")->getInstructionCount() > fminus::opt::kMostSteps);
+    const auto machine = llvm::cantFail(fminus::hostTargetMachine());
+    fminus::prepareModule(*module, *machine);
+    fminus::optimiseModule(*module, *machine, llvm::OptimizationLevel::O2);
+    for (const char* name : {"chain", "calls", "loop", "blocks"})
+    {
+        CAPTURE(name);
+        CHECK(module->getFunction(name)->hasOptNone());
+    }
+    for (const char* name : {"sixty", "ordinary", "wide"})
+    {
+        CAPTURE(name);
+        CHECK_FALSE(module->getFunction(name)->hasOptNone());
+    }
+
+    // And its module's code is -O0's, whose passes follow no chain; the machine's level is the next module's again.
+    {
+        const fminus::opt::PlainCode level(*module, *machine);
+        CHECK(machine->getOptLevel() == llvm::CodeGenOptLevel::None);
+    }
+    CHECK(machine->getOptLevel() == llvm::CodeGenOptLevel::Aggressive);
+    const fminus::opt::PlainCode level(llvm::Module("empty", context), *machine);
+    CHECK(machine->getOptLevel() == llvm::CodeGenOptLevel::Aggressive);
+}
+
+TEST_CASE("a function left as it is computes as written", "[nesting]")
+{
+    const int statements = static_cast<int>(fminus::opt::kMostSteps) / 2 + 100;
+    std::string errors;
+    auto jit = compile("float flat(float x, float n) { " + repeated(statements, "x = x * 0.75f + n;\n")
+                           + "return x; }\n"
+                             "int twice(int x, int n) { for (int k = 0; k < 2; ++k) { "
+                           + repeated(statements, "x = x > n ? x - 7 : x * 3;\n") + "} return x; }\n"
+                             "float flatLoop(float x, float n, int count) { for (int k = 0; k < count; ++k) "
+                             "x = x * 0.75f + n; return x; }\n"
+                             "int twiceLoop(int x, int n, int count) { for (int k = 0; k < 2 * count; ++k) "
+                             "x = x > n ? x - 7 : x * 3; return x; }\n",
+                       &errors);
+    INFO(errors);
+    REQUIRE(jit);
+    const float x = lookup<float(float, float)>(*jit, "flat")(3.0f, 0.3f);
+    CHECK(x == lookup<float(float, float, int)>(*jit, "flatLoop")(3.0f, 0.3f, statements));
+    CHECK(x > 1.19f);
+    CHECK(x < 1.21f);
+    CHECK(lookup<int(int, int)>(*jit, "twice")(5, 100)
+          == lookup<int(int, int, int)>(*jit, "twiceLoop")(5, 100, statements));
+}
 
 TEST_CASE("work on the deep stack gives its result, or its exception, in the caller's floating-point mode", "[nesting]")
 {

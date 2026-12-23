@@ -254,18 +254,18 @@ diff --git a/src/support/HostTarget.cpp b/src/support/HostTarget.cpp
 index f9ef369..6cb2dfe 100644
 --- a/src/support/HostTarget.cpp
 +++ b/src/support/HostTarget.cpp
-@@ -5,6 +5,7 @@
- #include "opt/KnobVersioning.h"
+@@ -6,6 +6,7 @@
+ #include "opt/LongChains.h"
  #include "opt/LoopBudget.h"
  #include "opt/MathKernels.h"
 +#include "opt/Passes.h"
  #include "opt/ZeroInitElision.h"
  #include "support/DeepStack.h"
  #include "support/LLVMInit.h"
-@@ -95,6 +96,7 @@ namespace fminus
-         tuning.SLPVectorization = true;
+@@ -116,6 +117,7 @@ namespace fminus
          raiseSlpThreshold();
-         llvm::PassBuilder passes(&machine, tuning);
+         opt::leaveLongChains(callbacks);   // functions some passes would recurse too deep in (opt/LongChains.h)
+         llvm::PassBuilder passes(&machine, tuning, std::nullopt, &callbacks);
 +        opt::registerPasses(passes);
  
          // A vector math library, in the fast math mode only (the module's kMathFlag; HostTarget.h). On Apple systems,
