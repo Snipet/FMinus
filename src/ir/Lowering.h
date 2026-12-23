@@ -46,6 +46,8 @@
 //     Denormals.cpp     Denormals::Flush: constants folded as flushing hardware computes them (Denormals.h), every
 //                       function marked so for LLVM, and each entry point setting the mode around its body
 //     Bounds.cpp        Options::boundsCheck: the arrays an access reaches, and the checks of its index against them
+//     Wraps.cpp         where an int wraps (the loop budget, bounds checks), the loops that count one up by a constant,
+//                       ended before their step would pass the greatest int
 // A new node is lowered in the file its kind belongs to. The build says which members still need it: a std::visit
 // without its lambda fails to compile, and a switch without its enumerator trips -Wswitch.
 #pragma once
@@ -1090,6 +1092,9 @@ namespace fminus::ir::detail
                         llvm::Value* index);
         static std::string spelled(const ast::Expr& expr);
 
+        // ---- Wraps.cpp ----------------------------------------------------------------------------------------------
+        void endBeforeWraps();
+
         // ---- the state of one lowering ----------------------------------------------------------------------------
         llvm::Module& module_;
         Diagnostics& diagnostics_;
@@ -1105,7 +1110,6 @@ namespace fminus::ir::detail
         const ast::Function* function_ = nullptr;                          // the function being lowered
         const ast::Function topLevel_{};   // what function_ is while a top-level constant's initialiser is lowered
         std::vector<Breakable> breakables_;                                // the loops and switches around
-        std::size_t returns_ = 0;                                          // the return statements lowered so far
         std::vector<Switch> switches_;                                     // the switches around, inner last
         std::vector<DeferScope> deferScopes_;   // the function's blocks being lowered, inner last (Statements.cpp)
         // The defer statements whose deferred statement was lowered once: it reported its errors then, and each later
@@ -1141,8 +1145,8 @@ namespace fminus::ir::detail
         // charge it that once, however long it ran. And under nsw the sum of two ints from 0 up is never below 0: in
         // `const int at = i + k; if (at < 8) return t[at];` the check would go, and an index past the greatest int
         // with it. Two things keep what nsw gives the optimiser of most loops: an index written with + - and * is
-        // worked out in 64 bits (widened(), Memory.cpp), and a for that counts up by a constant ends before its step
-        // would wrap (Statements.cpp, endBeforeItWraps). With neither option an overflow is undefined, as C's is.
+        // worked out in 64 bits (widened(), Memory.cpp), and a loop that counts up by a constant ends before its step
+        // would wrap (Wraps.cpp). With neither option an overflow is undefined, as C's is.
         bool wraps_;
         // Whether the arithmetic the next lower() is part of has a double, as the arithmetic around it says: its floating
         // constants are then doubles (Expressions.cpp, lowerAs). None at the top of an arithmetic.

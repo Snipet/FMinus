@@ -1,9 +1,8 @@
 // src/ir/Statements.cpp: statements. Blocks, declarations and return, and C's control flow: if, while, for, switch and
 // its labels, break and continue, in blocks named as clang names them (if.then, while.cond, for.inc, sw.bb, ...). A
 // loop whose condition is not a constant expression must make progress, as in C11 (llvm.loop.mustprogress), but in a
-// program compiled with the loop budget, where any may run for ever; and where an int wraps, a for that counts up by a
-// constant ends before its step would (endBeforeItWraps). And TS 25755's defer, a rewrite as the program is compiled:
-// each exit of a block lowers the deferred statements of the blocks it leaves, where it leaves them.
+// program compiled with the loop budget, where any may run for ever. And TS 25755's defer, a rewrite as the program is
+// compiled: each exit of a block lowers the deferred statements of the blocks it leaves, where it leaves them.
 #include "ir/Lowering.h"
 #include "opt/LoopBudget.h"
 
@@ -14,10 +13,7 @@
 #include <llvm/IR/Module.h>
 
 #include <algorithm>
-#include <cstdint>
-#include <limits>
 #include <tuple>
-#include <utility>
 
 namespace fminus::ir::detail
 {
@@ -157,10 +153,7 @@ namespace fminus::ir::detail
         std::visit(Overloaded{
                        [&](const ast::DeclStmt& decl) { declareVariable(stmt.location, decl); },
                        [&](const ast::ExprStmt& statement) { lower(*statement.expr); },
-                       [&](const ast::ReturnStmt& ret) {
-                           ++returns_;
-                           lowerReturn(stmt.location, ret);
-                       },
+                       [&](const ast::ReturnStmt& ret) { lowerReturn(stmt.location, ret); },
                        [&](const ast::BlockStmt& block) { lowerBlock(block.items); },
                        [&](const ast::EmptyStmt&) {},
                        [&](const ast::IfStmt& branch) { lowerIf(branch); },
@@ -519,78 +512,10 @@ namespace fminus::ir::detail
         builder_.SetInsertPoint(endBlock);
     }
 
-    namespace
-    {
-        // Where an int wraps (wraps_, Lowering.h), a for that counts an int of its own up by a constant, `for (int i =
-        // a; i < n; i += 2)`, ends where its next step would pass the greatest int: its end becomes the lesser of n and
-        // the greatest int - 1 (llvm.smin). C has no such step; wrapped, i would go on below 0, for ever. What it buys
-        // is the loop's count: an i + 2 that may wrap has none, and the loop would stay scalar, where nsw lets LLVM
-        // vectorise it. It costs a minimum before the loop, and nothing for a step of 1 and `i < n`.
-        //
-        // `counter` is the int's stack slot, `condition` the loop's, lowered: `i < n`, `i <= n`, or either of i + a
-        // constant (`i + poly_lanes() <= n`); and `step` the block of its step. A loop that sets its int anywhere else,
-        // or takes its address, is left alone.
-        void endBeforeItWraps(const llvm::AllocaInst* counter, llvm::Value* condition, const llvm::BasicBlock* step)
-        {
-            const auto counts = [&](const llvm::Value* value) {
-                const auto* load = llvm::dyn_cast_if_present<llvm::LoadInst>(value);
-                return load != nullptr && load->getPointerOperand() == counter;
-            };
-            // x of `x + k`, k a constant int above 0, and k; or null.
-            const auto plus = [](const llvm::Value* value) -> std::pair<const llvm::Value*, std::int64_t> {
-                const auto* sum = llvm::dyn_cast<llvm::BinaryOperator>(value);
-                if (sum == nullptr || sum->getOpcode() != llvm::Instruction::Add)
-                    return {nullptr, 0};
-                for (const unsigned constant : {1U, 0U})
-                {
-                    if (const auto* k = llvm::dyn_cast<llvm::ConstantInt>(sum->getOperand(constant));
-                        k != nullptr && k->getSExtValue() > 0)
-                        return {sum->getOperand(1 - constant), k->getSExtValue()};
-                }
-                return {nullptr, 0};
-            };
-            auto* test = llvm::dyn_cast<llvm::ICmpInst>(condition);
-            if (test == nullptr
-                || (test->getPredicate() != llvm::CmpInst::ICMP_SLT && test->getPredicate() != llvm::CmpInst::ICMP_SLE)
-                || (!counts(test->getOperand(0)) && !counts(plus(test->getOperand(0)).first)))
-                return;
-            const llvm::StoreInst* stepped = nullptr;
-            unsigned stores = 0;
-            for (const llvm::User* user : counter->users())
-            {
-                if (llvm::isa<llvm::LoadInst>(user))
-                    continue;
-                const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
-                if (store == nullptr || store->getPointerOperand() != counter)
-                    return;
-                ++stores;
-                if (store->getParent() == step)
-                    stepped = store;
-            }
-            if (stores != 2 || stepped == nullptr)   // where it starts, and the step
-                return;
-            const auto [from, by] = plus(stepped->getValueOperand());
-            if (!counts(from))
-                return;
-            // The greatest end from whose last value of i, end - 1 for <, one more step stays an int.
-            constexpr std::int64_t greatest = std::numeric_limits<std::int32_t>::max();
-            const std::int64_t most = greatest - by + (test->getPredicate() == llvm::CmpInst::ICMP_SLT ? 1 : 0);
-            llvm::Value* end = test->getOperand(1);
-            const auto* known = llvm::dyn_cast<llvm::ConstantInt>(end);
-            if (most == greatest || (known != nullptr && known->getSExtValue() <= most))
-                return;
-            llvm::IRBuilder<> at(test);
-            test->setOperand(1, at.CreateBinaryIntrinsic(llvm::Intrinsic::smin, end,
-                                                         at.getInt32(static_cast<std::uint32_t>(most)), {}, "end"));
-        }
-    } // namespace
-
     // for (init; cond; step) body: init, then for.cond -> for.body -> for.inc (the step) -> for.cond, until
     // for.end. continue goes to for.inc, so the step still runs. The init's declarations are the loop's. for.inc's
     // branch back carries llvm.loop.mustprogress when there is a condition and it is not a constant expression. With
-    // no condition, or a constant one (branchOn()), only a break reaches for.end. Where an int wraps, a loop that no
-    // break and no return leaves ends before its step wraps (endBeforeItWraps, above): each of its iterations takes the
-    // step, so the ones it loses are ones C leaves undefined.
+    // no condition, or a constant one (branchOn()), only a break reaches for.end.
     void Lowering::lowerFor(const ast::ForStmt& loop)
     {
         scopes_.emplace_back();
@@ -602,15 +527,12 @@ namespace fminus::ir::detail
         const llvm::Instruction* entry = builder_.CreateBr(condBlock);
 
         builder_.SetInsertPoint(condBlock);
-        llvm::Value* condition = nullptr;
         if (loop.condition)
-        {
-            condition = convert(lower(*loop.condition), ast::Type::Bool, loop.condition->location, Use::Condition);
-            branchOn(*loop.condition, condition, bodyBlock, endBlock);
-        }
+            branchOn(*loop.condition,
+                     convert(lower(*loop.condition), ast::Type::Bool, loop.condition->location, Use::Condition),
+                     bodyBlock, endBlock);
         else
             builder_.CreateBr(bodyBlock);   // no condition: until a break or a return
-        const std::size_t returns = returns_;
 
         builder_.SetInsertPoint(bodyBlock);
         breakables_.push_back({Breakable::Kind::Loop, endBlock, incBlock, deferScopes_.size()});
@@ -624,18 +546,6 @@ namespace fminus::ir::detail
         builder_.CreateBr(condBlock);
         if (loop.condition && !isConstant(*loop.condition))
             mustProgress(condBlock, entry);
-        if (wraps_ && condition != nullptr && returns_ == returns && endBlock->hasNPredecessors(1))
-        {
-            for (const ast::Stmt& item : loop.init)
-            {
-                const auto* decl = std::get_if<ast::DeclStmt>(&item.node);
-                const Binding* counter = decl != nullptr ? lookup(decl->name) : nullptr;
-                if (counter == nullptr)
-                    continue;
-                if (const auto* slot = llvm::dyn_cast_if_present<llvm::AllocaInst>(counter->slot))
-                    endBeforeItWraps(slot, condition, incBlock);
-            }
-        }
 
         builder_.SetInsertPoint(endBlock);
         scopes_.pop_back();

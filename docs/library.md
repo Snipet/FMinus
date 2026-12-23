@@ -88,10 +88,11 @@ gain(in, out, n, 0.5f);                                       // one call a bloc
   within its budget a call computes what it would without it, bit for bit, and at the same speed in most programs
   ([extending.md](extending.md), recipe 29, has the measurements). An `int` that overflows wraps in such a program, so
   that the budget counts the loops the machine runs. That costs an instruction an iteration where an index is a sum an
-  `int` holds first (`const int at = i + j; ... in[at]`) or a function is handed, tens of percent in an inner loop as
-  light as a FIR's; `in[i + j]` costs what it did. A call that ran out leaves the instance as its optimised code had it,
-  which need not be any point of the source: re-initialise the instance (or discard it) before running the program
-  again. Off by default; unlimited until the host sets it.
+  `int` holds first (`const int at = i + j; ... in[at]`) or a function is handed, or where a loop steps by what is no
+  constant (`i += hop`), tens of percent in an inner loop as light as a FIR's; `in[i + j]` and `i += 2` cost what they
+  did. A call that ran out leaves the instance as its optimised code had it, which need not be any point of the source:
+  re-initialise the instance (or discard it) before running the program again. Off by default; unlimited until the host
+  sets it.
 - **Bounds checks.** A program compiled with `Options::boundsCheck`, a development build, checks every access whose
   array the compiler sees against the array's extent (an element must be one of its own, a pointer formed from it may
   also point one past its end), and a call whose check fails returns early, 0, with every function of the program that

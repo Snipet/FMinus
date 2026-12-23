@@ -1,0 +1,42 @@
+// A reply leaves a loop in a route, as a return leaves a function: where an int wraps, such a loop does not end before
+// its step would pass the greatest int (src/ir/Wraps.cpp), or a request could lose an iteration that replies. The number
+// comes from the request. Through the driver, a program asks its own server for /next/2147483647, whose first iteration
+// replies 200 and never steps: nothing binds anything but 127.0.0.1, or connects anywhere else.
+// REQUIRES: web-server
+// RUN: fminus %s -O0 --loop-budget 0 | FileCheck %s
+// RUN: fminus %s -O0 --bounds-check | FileCheck %s
+// RUN: fminus %s -O0 --loop-budget 1000 --run main 2147483647 --web-listen 127.0.0.1:0 \
+// RUN:   --web-allow 'http://127.0.0.1:*/next/*' 2>&1 | FileCheck %s --check-prefix=SERVED
+// RUN: fminus %s --loop-budget 1000 --run main 2147483647 --web-listen 127.0.0.1:0 \
+// RUN:   --web-allow 'http://127.0.0.1:*/next/*' 2>&1 | FileCheck %s --check-prefix=SERVED
+
+// CHECK-LABEL: define i32 @main(i32 %first)
+// CHECK:       for.cond:
+// CHECK-NOT:     smin
+int main(int first)
+{
+    http_server server = http_listen();
+    const int port = http_port(server);
+    if (port <= 0)
+        return port;
+    http_response asked = http_get("http://127.0.0.1:%d/next/%d", port, first);
+    serve (server, 5000)
+    {
+        route "GET /next/{n}" (int n)
+        {
+            for (int i = n; i <= 2147483647; ++i)
+                reply 200;
+            for (int i = n; i <= 2147483647; i += 2)
+            {
+                if (i > 0)
+                    reply 201;
+            }
+            reply 404;
+        }
+    }
+    const int status = http_wait(asked, 5000);
+    http_close(asked);
+    return status;
+}
+
+// SERVED: 200

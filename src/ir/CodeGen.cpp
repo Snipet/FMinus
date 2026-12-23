@@ -13,8 +13,9 @@
 // The parts are one class, Lowering (Lowering.h), whose members are defined by what they lower: types and conversions
 // (Types.cpp), functions (Functions.cpp), statements (Statements.cpp), expressions (Expressions.cpp), calls and
 // builtins (Calls.cpp), the math builtins' modes (Math.cpp), vectors (Vectors.cpp), memory (Memory.cpp), modules
-// (Modules.cpp). This file runs them, and then the check of the functions' effects (Effects.cpp), which needs every
-// body's calls, and under Denormals::Flush the entry points' wrappers (Denormals.cpp), which need them too.
+// (Modules.cpp). This file runs them, and then what needs every body: the check of the functions' effects (Effects.cpp),
+// where an int wraps the ends of the loops that count one up (Wraps.cpp), and under Denormals::Flush the entry points'
+// wrappers (Denormals.cpp).
 #include "ir/CodeGen.h"
 
 #include "ir/Lowering.h"
@@ -60,7 +61,8 @@ namespace fminus::ir
         // where it is (Modules.cpp: a field's array may be sized by an enumeration constant before it), the top
         // level's constants (Constants.cpp), and the functions, whose bodies it lowers there. A prototype that no
         // definition followed and that names libm's function then gets what libm's does (describeLibm), and every
-        // function marked nonallocating or nonblocking is checked against its calls.
+        // function marked nonallocating or nonblocking is checked against its calls. Where an int wraps, the loops
+        // that count one up then end before it does (endBeforeWraps), which needs every body, and the calls in it.
         // Under Denormals::Flush, last, every definition is marked flushing and the entry points are wrapped, which
         // needs every call known (Denormals.cpp).
         void Lowering::lower(const ast::Program& program)
@@ -134,6 +136,8 @@ namespace fminus::ir
             finishWebRoutes();      // and the table http_listen hands the library
             describeLibm();
             checkEffects(program);
+            if (wraps_ && !diagnostics_.hasErrors())
+                endBeforeWraps();
             if (denormals_ == Denormals::Flush && !diagnostics_.hasErrors())
                 flushDenormals(program);
         }

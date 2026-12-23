@@ -5097,7 +5097,8 @@ through a `const float*`).
 ## Recipe 29: the loop budget, runaway-loop protection
 
 *In the compiler. Code: `src/opt/LoopBudget.h` and `.cpp` (`LoopBudgetPass`, and the budget's global,
-`loopBudgetGlobal`); `ir::Options::loopBudget` and its module flag in `src/ir/CodeGen.h` and `.cpp`; the pipeline's last
+`loopBudgetGlobal`); `ir::Options::loopBudget` and its module flag in `src/ir/CodeGen.h` and `.cpp`; an `int` that
+wraps in `src/ir/` (`wraps_`, `Lowering.h`; `widened`, `Memory.cpp`; `endBeforeWraps`, `Wraps.cpp`); the pipeline's last
 pass in `src/support/HostTarget.cpp`; `Program::Options::loopBudget`, `setLoopBudget`, `loopBudgetLeft` and
 `loopBudgetExceeded` in `include/fminus/FMinus.h` and `src/api/FMinus.cpp`; `fminus --loop-budget n` in
 `tools/fminus/main.cpp`; an executable's in `addEntryPoint` (`src/support/Aot.cpp`), with
@@ -5264,9 +5265,9 @@ cannot see it. `for (int i = 0; i < n; ++i)` says so itself, and two rules spare
   written twice does not agree with itself so: `if (i * k >= 0 && i * k < 8) t[i * k]` tests what an `int` wraps to, and
   reads at the whole product. C leaves both undefined.) The 64-bit operations carry no `nsw`: a sum of products of
   `int`s may pass even an `i64`, and a bounds check's own compare must not rest on what is undefined.
-- **A `for` that counts its own `int` up by a constant ends before its step would pass the greatest `int`**
-  (`endBeforeItWraps`, `Statements.cpp`). `i < n; i += 2` tests `i` against the lesser of `n` and 2147483646, and `i +
-  poly_lanes() <= n; i += poly_lanes()` likewise:
+- **A loop that counts an `int` up by a constant ends before its step would pass the greatest `int`** (`Wraps.cpp`),
+  a `for` or a `while`. `i < n; i += 2` tests `i` against the lesser of `n` and 2147483646, and `i + poly_lanes() <= n;
+  i += poly_lanes()` likewise:
 
   ```llvm
   for.cond:
@@ -5278,15 +5279,39 @@ cannot see it. `for (int i = 0; i < n; ++i)` says so itself, and two rules spare
 
   Then `i + 2` never overflows, which ScalarEvolution sees from the range of `%end`: the loop has a count, and
   vectorises. Without it, the step may wrap near the greatest `int`, and mid/side over interleaved samples took 2.7
-  times as long, a gain of two samples a step 4.9 times. An iteration the loop loses by it is one whose step C leaves
-  undefined, so a loop that a `break` or a `return` may leave first, or whose body sets its `int`, is left as it is.
+  times as long, a gain of two samples a step 4.9 times.
+
+The second takes these loops (`countedLoop`). The test is `i < n` or `i <= n`, or either turned round (`n > i`), with
+`i` or `i` and a constant (`i + 1 < n`). The step adds a constant above 0, `i += 2` or `i = 2 + i`: a number, an
+enumerator, `poly_lanes()`, or a local that is set in one place, to one (`const int step = 2;`). The `int` may be
+declared in the `for` or before it, and read after it, as a `poly` loop's is for its masked tail
+([simd.md](simd.md)).
+
+And it takes them only where the iteration a loop loses is one that C's program ends in: C's step overflows after it, or
+the `i + 1` of the next test does. So every iteration that begins has to take the step and come to the test again:
+
+- the loop is left by its test alone. A `break` or a `return` might leave it before the step, and so might a `reply` in
+  a route: `for (int i = first; i <= 2147483647; ++i) reply 200;` would answer nothing for the greatest `int`. (A bounds
+  check that fails does not count: an access outside its array is as undefined as the step. So such a check in the lost
+  iteration, at an index within a step of the greatest `int`, is not reported.)
+- the step is the one place in the loop that sets the `int`, every iteration passes it (a `continue` before a `while`'s
+  step does not), and nothing has its address;
+- nothing in the loop may stay there for ever, as C allows a loop whose condition is a constant to (`while (1)`; any
+  other, C11 6.8.5p6 lets the compiler take to end, and this rule does): no such loop inside it, and no call that might
+  not come back (`staying`), of a function the program only declares (`exit`), of one with such a loop or that can call
+  itself again, or of one that calls one of these.
+
+It is worked out on the IR, once every body is lowered (`endBeforeWraps`): there a loop's ways out are the edges out of
+it, whatever statement made them, an `int`'s uses are all known, also those after the loop, and so are the calls. The
+first version decided in `lowerFor`, as each loop was lowered. It saw only a `for` that declared its `int`, and only the
+ways out it was told of: not a `reply`, nor a call of `exit`.
 
 What still pays keeps a `sext` in every iteration, or has no count: an index that is a sum an `int` holds first (`const
-int at = i + j; ... in[at]`) or that a function is handed (`at(in, i + j)`), a loop that steps by what is no constant
-(`i += hop`), and a `while` that steps by more than one. The first is the one to look out for, in an inner loop as light
-as a FIR's or an FFT's, and the sum written in the brackets avoids it. (Working out the variable's sum in 64 bits too
-would spare most of it, but `at` could then pass a test that its element does not.) Measurements, below, has what each
-costs.
+int at = i + j; ... in[at]`) or that a function is handed (`at(in, i + j)`), and a loop that steps by what is no
+constant (`i += hop`), or by more than one with another way out. The first is the one to look out for, in an inner loop
+as light as a FIR's or an FFT's, and the sum written in the brackets avoids it. (Working out the variable's sum in 64
+bits too would spare most of it, but `at` could then pass a test that its element does not.) Measurements, below, has
+what each costs.
 
 ### Stopping, and returning
 
@@ -5429,10 +5454,11 @@ compare-and-swap loop on x86-64).
 
 - `tests/unit/LoopBudgetTest.cpp`, in the JIT at each level: a loop that never ends returns early with the flag, and
   `left` at -1; so do loops LLVM can prove endless (a forgotten step, a flag never set), and one whose `int` or whose
-  pointer steps past its end; a loop that counts past the greatest `int` ends where it wraps, and a `for` that counts up
-  by a constant before it does, but for one a `return`, a `break` or its own body may end; an index that an `int` holds
-  is what it wrapped to, and one written as a product is not; a loop that steps by two vectorises; unlimited until set,
-  what is left carried to the next call, and a `while`'s exact count at `-O0`; a counted (vectorised) loop charged
+  pointer steps past its end; a loop that counts past the greatest `int` ends where it wraps, and one that counts up by
+  a constant before it does, but for one a `return`, a `break` or its own body may end, or one that holds or calls what
+  may stay for ever; an index that an `int` holds is what it wrapped to, and one written as a product is not; a loop
+  that steps by two vectorises, in each form it may be written in; unlimited until set, what is left carried to the
+  next call, and a `while`'s exact count at `-O0`; a counted (vectorised) loop charged
   before it starts, all of it or none, its charge exactly what it takes; -1 left after a stop, so that a pointer loop
   charged 2^62 - 2 stops however many calls run out; a loop over bytes (IR by hand), whose count may not fit an
   `int64_t`, counted a branch back at a time; a loop's stores to its output there up to the branch back where it
@@ -5449,6 +5475,9 @@ compare-and-swap loop on x86-64).
   option; `--run`'s counts and messages, an executable's main and its call through the laundered address, a `while
   (1)` main built at `-O2` that exits with 3, the reserved name; and `Inputs/loop-budget/region.fm`, a region's body
   and what it calls writing back with `atomicrmw min`, a function only the caller runs with a store.
+- `tests/lit/fminus/wraps.fm`: each form of a loop that ends before its step wraps, with its `llvm.smin`, and each that
+  may not, without; and `tests/lit/fminus/serve-wraps.fm` (the web library's server), a loop that a `reply` leaves,
+  which answers a request for the greatest `int`.
 
 ### Measurements
 
@@ -5492,25 +5521,39 @@ core, the best of 14 runs of 300, the two alternating; ns a sample with the budg
 | a 32-tap FIR, `in[i + j]` | 9.21 | 9.18 | 0% |
 | the same, `const int at = i + j;` and `in[at]` | 9.19 | 11.25 | +22% |
 | the same, `at(in, i + j)`, a function's `p[i]` | 9.18 | 11.25 | +23% |
-| a FIR whose length is not known, `in[i - j + 64]` | 7.55 | 7.74 | +3% |
+| a FIR whose length is not known, `in[i - j + 64]` | 6.84 | 6.84 | 0% |
 | the same, `const int at = i - j + 64;` and `in[at]` | 7.28 | 11.55 | +59% |
 | an FFT's butterflies, `out[i + j]` and `out[i + j + half]` | 1.68 | 2.00 | +19% |
 | the same, `const int p = i + j;` and `const int q = p + half;` | 1.50 | 2.87 | +91% |
 | mid and side of interleaved samples, `i += 2` | 0.136 | 0.136 | 0% |
-| a gain of `in[i]` and `in[i + 1]`, `i += 2` | 0.072 | 0.073 | +1% |
-| the energy of frames of four, `i += 4` | 0.143 | 0.150 | +5% |
-| `poly` loops, `i + poly_lanes() <= n; i += poly_lanes()`: a gain | 0.092 | 0.092 | 0% |
-| the same, `tanhf` | 0.787 | 0.785 | 0% |
-| a gain, `i += hop`, `hop` a parameter | 0.197 | 0.257 | +31% |
-| the gain of `in[i]` and `in[i + 1]` in a `while (i + 1 < n)`, `i += 2` | 0.071 | 0.364 | 5.1 times |
+| a gain of `in[i]` and `in[i + 1]`, `i += 2` | 0.069 | 0.070 | +1% |
+| the same, its `int` declared before the `for` | 0.069 | 0.069 | 0% |
+| the same, `const int step = 2;` and `i += step` | 0.067 | 0.069 | +4% |
+| the same, `n > i` | 0.066 | 0.070 | +5% |
+| the same, a `while (i + 1 < n)` | 0.068 | 0.068 | 0% |
+| the same, with a `break` it never takes (scalar in both) | 0.402 | 0.408 | +2% |
+| the energy of frames of four, `i += 4` | 0.149 | 0.149 | 0% |
+| the same, `const int hop = 4;` and `i += hop` | 0.148 | 0.149 | 0% |
+| `poly` loops, `i + poly_lanes() <= n; i += poly_lanes()`: a gain | 0.087 | 0.085 | -2% |
+| the same, `const int lanes = poly_lanes();` | 0.085 | 0.085 | 0% |
+| the same, `tanhf` | 0.787 | 0.786 | 0% |
+| `poly` loops whose `int` is read after them, for a masked tail: a gain | 0.088 | 0.099 | +12% |
+| the same, an RMS (`examples/meter/`) | 0.100 | 0.107 | +7% |
+| the same, `tanhf` | 0.804 | 0.820 | +2% |
+| a gain, `i += hop`, `hop` a parameter | 0.194 | 0.258 | +33% |
 
-The noise is about 5% in the kernels under a tenth of a nanosecond, and 2% in the others. So a loop that steps by one or
-by a constant costs what it did, its index written in the brackets; a sum an `int` holds, or a function is handed, costs
-its `sext` an iteration, which a loop of one multiplication and one addition feels; and the last two, whose step may wrap
-as far as LLVM can see, do not vectorise. The FFT's in brackets pays for its middle loop, `i += len`, which starts an
-inner loop of one butterfly, then two, then four. The examples' own kernels (`biquad`, `voices`, `delay`, `convolver`,
-`saturator`) take the same time within the noise, 4%. Bounds checks alone cost the same but for the `while`, which
-vectorises, since there LLVM may still assume that a loop ends: the FIRs in an `int` +19% and +69%, the FFT +21%.
+The noise is about 5% in the kernels under a tenth of a nanosecond, and 2% in the others, but for the FIR of unknown
+length, which runs at anything from 6.0 to 7.8 either way (its row is of the medians). So a loop that steps by one or by
+a constant, and leaves by its test alone, costs what it did, its index written in the brackets. The `poly` loop of the
+house form (`docs/simd.md`), whose tail reads the `int` the loop left, takes two instructions more a vector: LLVM worked
+that `int` out from `n`, and from the lesser of `n` and another it does not, so it keeps a count of its own. Before the
+second rule took loops of these forms, the ones with the `int` before the `for` took 25 to 40% longer, and the gains of
+two samples a step that are not written `for (int i = ...; i < n; i += 2)` over five times as long. A sum an `int`
+holds, or a function is handed, costs its `sext` an iteration, which a loop of one multiplication and one addition
+feels, and so does a step that is no constant. The FFT's in brackets pays for its middle loop, `i += len`, which starts
+an inner loop of one butterfly, then two, then four. The examples' own kernels (`biquad`, `voices`, `delay`,
+`convolver`, `saturator`) take the same time within the noise, 4%. Bounds checks alone cost about the same: the FIRs in
+an `int` 26% and 69% longer, the FFT 18%, the gain of a parameter's step 47%, the `poly` gain with its tail 14%.
 
 ## Recipe 30: bounds checks, for development builds
 

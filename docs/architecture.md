@@ -410,8 +410,9 @@ arrives, and with `loopBudget` a third, `fminus.loop-budget`, and the budget's g
 the JIT must see when the module is added (extending.md, recipe 29); with `boundsCheck` likewise `fminus.bounds-check`
 and the record's global, `fminus_rt_bounds`, and the description of each check in the named metadata
 `fminus.bounds.sites` (recipe 30). A `Lowering` object then runs two passes over the program, the second through
-the file in source order, and checks the functions' effects after them; under `Denormals::Flush` it then marks every
-definition flushing and wraps the entry points (`flushDenormals`), which needs every call known. `Lowering` is one class
+the file in source order, and checks the functions' effects after them; with either option it then ends the loops that
+count an `int` up before it wraps (`endBeforeWraps`), and under `Denormals::Flush` it marks every definition flushing
+and wraps the entry points (`flushDenormals`), which need every call known. `Lowering` is one class
 (`Lowering.h`, internal to `src/ir/`, in `fminus::ir::detail`), but its members are defined across the directory by what
 they lower:
 
@@ -443,6 +444,7 @@ they lower:
 | `Tbaa.cpp` | C's strict aliasing, told to LLVM: FMinus's tree of six types and each access's tag (`accessTag`, `tag`), which every load and store calls |
 | `Denormals.cpp` | `Denormals::Flush`: `DenormalFolder` (`Denormals.h`, the builder's constant folder, which flushes as the mode does), every definition marked `denormal_fpenv(preservesign)`, and each entry point wrapped to set the mode and call its body through an address LLVM cannot see into (`flushDenormals`, `wrapEntry`) |
 | `Bounds.cpp` | `Options::boundsCheck`: the extent a pointer into an array carries (`Extent`, made where an array decays, `arrayExtent`, and moved by pointer arithmetic and `&p[i]`, `movedExtent`), each check of an element, a pointer formed or a `poly_load`'s lanes against it (`checkBounds`, `checkLanes`, `failBounds`: a compare, a branch, and a call of `fminus.bounds.stop` that never returns, with the check's number, its description in the module's metadata), and how the source names the array (`spelled`) |
+| `Wraps.cpp` | with the loop budget or bounds checks, where an `int` wraps: the loops that count one up by a constant found in the IR once every body is lowered (`countedLoop`: their test, their step, no other way out), those whose calls all come back (`staying`) given an end from which the step is still an `int` (`endBeforeWraps`; extending.md, recipe 29) |
 
 The header declares every member under the name of its file, so it doubles as the map. A new node goes in the file its
 kind belongs to, and the compiler finds the rest: `lower`'s `std::visit` in `Expressions.cpp` and the statement visit in
@@ -677,11 +679,12 @@ C keeps the enumerated type, and `lowerSwitch` reads it for clang's `-Wswitch`, 
     function a parallel region's threads run writes its count back with an atomic min, so it never goes up during a
     call). Last, so it changes no decision the pipeline makes: within its budget a call computes what it did, bit for
     bit. What the pipeline may assume, the code generator settles as it writes the module: with the option no loop is
-    said to end, and an `int` wraps, so that the counts are the machine's (a `for` that counts up by a constant ends
-    before its step would, so that it keeps its count). A function it changed carries the attribute
-    `fminus-loop-budget` (`"counts"` or `"returns"`), and the pass leaves it alone when it runs again; an executable's
-    C main, the host there, carries `fminus-loop-budget-host`, is never changed, and calls the program's `main` through
-    a laundered address, so that nothing the optimiser finds of `main` before the pass changes the code after the call.
+    said to end, and an `int` wraps, so that the counts are the machine's (a loop that counts up by a constant, and
+    leaves by its test alone, ends before its step would, so that it keeps its count: `Wraps.cpp`). A function it
+    changed carries the attribute `fminus-loop-budget` (`"counts"` or `"returns"`), and the pass leaves it alone when it
+    runs again; an executable's C main, the host there, carries `fminus-loop-budget-host`, is never changed, and calls
+    the program's `main` through a laundered address, so that nothing the optimiser finds of `main` before the pass
+    changes the code after the call.
 
   The flags travel with the module, so the JIT, `fminus` and executables get them without a new argument. Recipe 6
   adds a pass the same way.

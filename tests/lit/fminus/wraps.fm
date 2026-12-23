@@ -1,0 +1,212 @@
+// A loop that counts an int up by a constant ends before its step would pass the greatest int, where an int wraps: with
+// the loop budget and with bounds checks (src/ir/Wraps.cpp). Its end becomes the lesser of n and the last from which
+// the step is still an int. Only where every iteration that begins takes the step and comes to the test again: not one
+// that a break or a return may leave, nor one that calls what may not come back.
+// RUN: fminus %s -O0 --loop-budget 0 | FileCheck %s
+// RUN: fminus %s -O0 --bounds-check | FileCheck %s
+// RUN: fminus %s -O0 | FileCheck %s --check-prefix=NEITHER
+// RUN: not fminus %s -O0 --loop-budget 1000 --run leaves 2147483647 | count 0
+// RUN: not fminus %s -O2 --loop-budget 1000 --run leaves 2147483647 | count 0
+// RUN: not fminus %s -O0 --loop-budget 1000 --run spins 1 2>&1 | FileCheck %s --check-prefix=SPINS
+// RUN: not fminus %s -O2 --loop-budget 1000 --run spins 1 2>&1 | FileCheck %s --check-prefix=SPINS
+// NEITHER-NOT: smin
+
+void exit(int code);
+
+enum { kStep = 2 };
+
+float half(float x)
+{
+    return x * 0.5f;
+}
+
+// What may not come back: a loop whose condition is a constant (C lets any other be taken to end), here behind a call,
+// and a function that calls itself.
+float wait(float x)
+{
+    while (1)
+    {
+        x = x * 1.0f;
+        if (x < 0)
+            return x;
+    }
+}
+
+float waits(float x)
+{
+    return half(wait(x));
+}
+
+float halved(float x)
+{
+    return x > 1 ? halved(x * 0.5f) : x;
+}
+
+// CHECK-LABEL: define i32 @before(i32 %n)
+// CHECK:       for.cond:
+// CHECK:         %end = call i32 @llvm.smin.i32(i32 {{%.*}}, i32 2147483646)
+// CHECK:         icmp slt i32 {{%.*}}, %end
+int before(int n)   // an int of before the for, read after it
+{
+    int i = 0;
+    for (; i < n; i += 2)
+        ;
+    return i;
+}
+
+// The house form of a poly loop (docs/simd.md).
+// CHECK-LABEL: define void @lanes(
+// CHECK:         %end = call i32 @llvm.smin.i32(i32 {{%.*}}, i32 21474836{{[0-9]+}})
+// CHECK:         icmp sle i32 {{%.*}}, %end
+void lanes(const float* restrict in, float* restrict out, int n)
+{
+    int i = 0;
+    for (; i + poly_lanes() <= n; i += poly_lanes())
+        poly_store(out + i, 0.5f * poly_load(in + i));
+    const poly bool rest = i + poly_index() < n;
+    poly_store(out + i, 0.5f * poly_load(in + i, rest), rest);
+}
+
+// CHECK-LABEL: define i32 @named(i32 %n)
+// CHECK:         %end = call i32 @llvm.smin.i32(i32 {{%.*}}, i32 2147483645)
+int named(int n)   // a step a const int holds
+{
+    int k = 0;
+    const int hop = 3;
+    for (int i = 0; i < n; i += hop)
+        k = i;
+    return k;
+}
+
+// CHECK-LABEL: define i32 @turned(i32 %n)
+// CHECK:         %end = call i32 @llvm.smin.i32(i32 {{%.*}}, i32 2147483645)
+// CHECK:         icmp sge i32 %end, {{%.*}}
+int turned(int n)
+{
+    int k = 0;
+    for (int i = 0; n >= i; i = kStep + i)
+        k = i;
+    return k;
+}
+
+// CHECK-LABEL: define float @during(float %x, i32 %n)
+// CHECK:         %end = call i32 @llvm.smin.i32(i32 {{%.*}}, i32 2147483645)
+float during(float x, int n)   // a while, stepped in the middle of its body, a loop and a call beside it
+{
+    int i = 0;
+    while (i + 1 <= n)
+    {
+        x = half(x);
+        i += 2;
+        for (int j = 0; j < 4; ++j)
+            x = x + 1;
+    }
+    return x;
+}
+
+// A bounds check that fails is no way out: an access past its array is as undefined as the step.
+// CHECK-LABEL: define i32 @reads(i32 %n)
+// CHECK:         %end = call i32 @llvm.smin.i32(i32 {{%.*}}, i32 2147483646)
+int reads(int n)
+{
+    const int t[4] = {1, 2, 3, 4};
+    int k = 0;
+    for (int i = 0; i < n; i += 2)
+        k += t[i];
+    return k;
+}
+
+// CHECK-LABEL: define i32 @leaves(i32 %n)
+// CHECK-NOT:     smin
+int leaves(int n)
+{
+    for (int i = 2147483646; i < n; i += 2)
+        exit(3);
+    return 7;
+}
+
+// CHECK-LABEL: define float @spins(float %x)
+// CHECK-NOT:     smin
+float spins(float x)
+{
+    for (int i = 2147483646; i <= 2147483646; i += 2)
+        x = waits(x);
+    return x;
+}
+
+// CHECK-LABEL: define float @turns(float %x, i32 %n)
+// CHECK-NOT:     smin
+float turns(float x, int n)
+{
+    for (int i = 0; i < n; i += 2)
+        for (;;)
+        {
+            x = x * 0.5f;
+            if (x < 1)
+                break;
+        }
+    for (int i = 0; i < n; i += 2)
+        while (1 && 1)
+        {
+            x = x + 1;
+            if (x > 9)
+                break;
+        }
+    return x;
+}
+
+// CHECK-LABEL: define float @recurs(float %x, i32 %n)
+// CHECK-NOT:     smin
+float recurs(float x, int n)
+{
+    for (int i = 0; i < n; i += 2)
+        x = halved(x) + x;
+    return x;
+}
+
+// CHECK-LABEL: define void @regions(
+// CHECK-NOT:     smin
+void regions(float* x, int n)
+{
+    for (int i = 0; i < n; i += 2)
+        parallel for (int j = 0; j < 8; ++j)
+            x[j] = waits(x[j]);
+}
+
+// CHECK-LABEL: define i32 @stops(i32 %n, i32 %what)
+// CHECK-NOT:     smin
+int stops(int n, int what)
+{
+    for (int i = 0; i < n; i += 2)
+        if (i == what)
+            return i;
+    for (int i = 0; i < n; i += 2)
+        if (i == what)
+            break;
+    return n;
+}
+
+// CHECK-LABEL: define i32 @sets(i32 %n)
+// CHECK-NOT:     smin
+int sets(int n)   // an int something else may set: here p, once it has its address
+{
+    int k = 0;
+    int i = 0;
+    int* p = &k;
+    for (int row = 0; row < 2; ++row)
+    {
+        for (; i < n; i += 2)
+            *p = 1;
+        p = &i;
+    }
+    while (k < n)
+    {
+        if (k == 5)
+            continue;
+        k += 2;
+    }
+    return k;
+}
+
+// CHECK-LABEL: define internal void @regions.parallel.1(
+// SPINS: fminus: --run: 'spins' ran past its loop budget of 1000 and returned early

@@ -192,7 +192,7 @@ TEST_CASE("a loop that counts up to the greatest int and past it computes one an
     }
 }
 
-TEST_CASE("a for that counts up by a constant ends where its step would pass the greatest int", "[budget]")
+TEST_CASE("a loop that counts up by a constant ends where its step would pass the greatest int", "[budget]")
 {
     // Wrapped, its int would go on below 0, for ever. Every iteration of such a loop takes its step, so the ones it
     // loses are ones C leaves undefined; a loop that a return or a break leaves, or that sets its int itself, loses
@@ -207,6 +207,27 @@ TEST_CASE("a for that counts up by a constant ends where its step would pass the
         };
         auto jit = compileAt(counting("below", "i < n; i += 4") + counting("upTo", "i <= n; ++i")
                                  + counting("whole", "i + 4 <= n; i = 4 + i") + counting("doubled", "i <= n; i += i")
+                                 + counting("turned", "n > i; i += 4")
+                                 + "int stepped(int i0, int n)\n"
+                                   "{\n"
+                                   "    const int step = 4;\n"
+                                   "    int k = 0;\n"
+                                   "    int i;\n"
+                                   "    for (i = i0; i < n; i += step)\n"
+                                   "        k = i;\n"
+                                   "    return i > 0 ? k : 0;\n"   // read after the loop: still an int's sum
+                                   "}\n"
+                                   "int during(int i0, int n)\n"
+                                   "{\n"
+                                   "    int k = 0;\n"
+                                   "    int i = i0;\n"
+                                   "    while (i < n)\n"
+                                   "    {\n"
+                                   "        k = i;\n"
+                                   "        i += 4;\n"
+                                   "    }\n"
+                                   "    return k;\n"
+                                   "}\n"
                                  + "int found(int i0, int n, int what)\n"
                                    "{\n"
                                    "    for (int i = i0; i <= n; ++i)\n"
@@ -247,9 +268,13 @@ TEST_CASE("a for that counts up by a constant ends where its step would pass the
             CHECK(budget.stopped == 0);
             return k;
         };
-        CHECK(last("below", 0, 10) == 8);
-        CHECK(last("below", greatest - 9, greatest - 4) == greatest - 5);
-        CHECK(last("below", greatest - 9, greatest) == greatest - 5);
+        for (const char* name : {"below", "turned", "stepped", "during"})
+        {
+            INFO(name);
+            CHECK(last(name, 0, 10) == 8);
+            CHECK(last(name, greatest - 9, greatest - 4) == greatest - 5);
+            CHECK(last(name, greatest - 9, greatest) == greatest - 5);
+        }
         CHECK(last("upTo", greatest - 9, greatest - 1) == greatest - 1);
         CHECK(last("upTo", greatest - 9, greatest) == greatest - 1);
         CHECK(last("whole", 0, 12) == 8);
@@ -259,6 +284,46 @@ TEST_CASE("a for that counts up by a constant ends where its step would pass the
         CHECK(last("again", greatest - 1, greatest) == 2);
         arm(budget, 1000);
         CHECK(lookup<int(int, int, int)>(*jit, "found")(greatest - 9, greatest, greatest) == greatest);
+        CHECK(budget.stopped == 0);
+    }
+}
+
+TEST_CASE("a loop whose iteration may not come to its step keeps it, near the greatest int too", "[budget]")
+{
+    // C defines the one iteration each of these begins, since what it calls or holds may stay for ever (C lets a loop
+    // be taken to end only when its condition is no constant): lost, the call would end as though it had come back.
+    for (int level = 0; level <= 3; ++level)
+    {
+        INFO("-O" << level);
+        std::string errors;
+        const auto looping = [](const std::string& name, const std::string& body) {
+            return "float " + name + "(float x, int n)\n{\n    for (int i = 2147483646; i < n; i += 2)\n        "
+                   + body + "\n    return x;\n}\n";
+        };
+        auto jit = compileAt("int abs(int x);\n"
+                             "float wait(float x) { while (1) { x = x * 1.0f; if (x < 0) return x; } }\n"
+                             "float waits(float x) { return wait(x) + 1; }\n"
+                             "float again(float x) { return x > 0 ? again(x * 1.0f) + 1 : x; }\n"
+                             "float half(float x) { return x * 0.5f; }\n"
+                                 + looping("inner", "while (1) { x = x * 1.0f; if (x < 0) break; }")
+                                 + looping("folded", "while (1 && 1) { x = x * 1.0f; if (x < 0) break; }")
+                                 + looping("never", "for (;;) x = x + 1;") + looping("called", "x = waits(x);")
+                                 + looping("recursive", "x = again(x);")
+                                 + looping("declared", "x = (float)abs((int)x);")   // for all it knows, C's exit
+                                 + looping("defined", "x = half(x);"),
+                             level, true, &errors);
+        INFO(errors);
+        REQUIRE(jit);
+        fminus_rt_loop_budget_state& budget = budgetOf(*jit);
+        for (const char* name : {"inner", "folded", "never", "called", "recursive", "declared"})
+        {
+            INFO(name);
+            arm(budget, 1000);
+            CHECK(lookup<float(float, int)>(*jit, name)(1.0f, std::numeric_limits<int>::max()) == 0.0f);
+            CHECK(budget.stopped == 1);
+        }
+        arm(budget, 1000);
+        CHECK(lookup<float(float, int)>(*jit, "defined")(1.0f, std::numeric_limits<int>::max()) == 1.0f);
         CHECK(budget.stopped == 0);
     }
 }
@@ -437,27 +502,46 @@ TEST_CASE("a loop with a count is charged it before it starts: it runs whole or 
 TEST_CASE("a loop that steps by more than one vectorises under the budget, though an int wraps", "[budget]")
 {
     // Two samples a step, 512 steps: a vectorised loop branches back once a vector of samples.
-    for (int level = 1; level <= 3; ++level)
+    const std::array<std::pair<const char*, const char*>, 6> forms{{
+        {"an int of the for's own", "for (int i = 0; i < n; i += 2)"},
+        {"an int of before it", "int i; for (i = 0; i < n; i += 2)"},
+        {"the same, no init", "int i = 0; for (; i < n; i += 2)"},
+        {"a const int's step", "const int step = 2; for (int i = 0; i < n; i += step)"},
+        {"turned round", "for (int i = 0; n > i; i += 2)"},
+        {"a sum", "for (int i = 0; i + 2 <= n; i = i + 2)"},
+    }};
+    const std::string body = " { out[i] = (float)i + 1.0f; out[i + 1] = (float)i + 2.0f; } }\n";
+    std::vector<std::pair<const char*, std::string>> programs;
+    for (const auto& [name, loop] : forms)
+        programs.emplace_back(name, "void fill(float* restrict out, int n) { " + std::string(loop) + body);
+    programs.emplace_back("a while", "void fill(float* restrict out, int n)\n"
+                                     "{\n"
+                                     "    int i = 0;\n"
+                                     "    while (i + 1 < n)\n"
+                                     "    {\n"
+                                     "        out[i] = (float)i + 1.0f;\n"
+                                     "        out[i + 1] = (float)i + 2.0f;\n"
+                                     "        i += 2;\n"
+                                     "    }\n"
+                                     "}\n");
+    for (const auto& [name, program] : programs)
     {
-        INFO("-O" << level);
-        auto jit = compileAt("void fill(float* restrict out, int n)\n"
-                             "{\n"
-                             "    for (int i = 0; i < n; i += 2)\n"
-                             "    {\n"
-                             "        out[i] = (float)i + 1.0f;\n"
-                             "        out[i + 1] = (float)i + 2.0f;\n"
-                             "    }\n"
-                             "}\n",
-                             level);
-        REQUIRE(jit);
-        fminus_rt_loop_budget_state& budget = budgetOf(*jit);
-        std::vector<float> out(1024, 0.0f);
-        arm(budget, 1'000'000);
-        lookup<void(float*, int)>(*jit, "fill")(out.data(), 1024);
-        CHECK(budget.stopped == 0);
-        CHECK(1'000'000 - budget.left < 256);
-        for (std::size_t i = 0; i < out.size(); ++i)
-            REQUIRE(out[i] == static_cast<float>(i) + 1.0f);
+        for (int level = 1; level <= 3; ++level)
+        {
+            INFO(name << " -O" << level);
+            std::string errors;
+            auto jit = compileAt(program, level, true, &errors);
+            INFO(errors);
+            REQUIRE(jit);
+            fminus_rt_loop_budget_state& budget = budgetOf(*jit);
+            std::vector<float> out(1024, 0.0f);
+            arm(budget, 1'000'000);
+            lookup<void(float*, int)>(*jit, "fill")(out.data(), 1024);
+            CHECK(budget.stopped == 0);
+            CHECK(1'000'000 - budget.left < 256);
+            for (std::size_t i = 0; i < out.size(); ++i)
+                REQUIRE(out[i] == static_cast<float>(i) + 1.0f);
+        }
     }
 }
 

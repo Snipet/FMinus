@@ -567,7 +567,8 @@ namespace fminus
         // loop that steps past its end (`for (int i = 7; i != 0; i -= 2)`) is counted as it runs. Most loops cost what
         // they did. One whose index is a sum that an int holds first (`const int at = i + j; ... in[at]`), or that a
         // function is handed, takes an instruction an iteration more, tens of percent in an inner loop as light as a
-        // FIR's (in[i + j] takes none), and a while that steps by more than one no longer vectorises (recipe 29).
+        // FIR's (in[i + j] takes none), and so may one that steps by what is no constant; one that steps by a constant
+        // above 1 and leaves by its test alone still vectorises (recipe 29).
         //
         // A call that ran out leaves the instance and what it wrote of the output as the optimised code had them when
         // it stopped, which need not be any point of the source: the optimiser keeps a module's field in a register
