@@ -2,9 +2,12 @@
 // clang's (256 of a kind): a program past one is an error where it passes it. A program within them compiles whatever
 // the stack of the thread that asks, and computes what it says: what recurses, the code generator, dump(), LLVM's
 // passes and its instruction selection, runs on a stack of its own (support/DeepStack.h), and a tree is destroyed
-// without recursion. DeepProgramTest.cpp, in tests/library/, compiles on small stacks through the public API.
+// without recursion. DeepProgramTest.cpp, in tests/library/, compiles on small stacks through the public API. What a
+// few lines of nesting could multiply without end has one too: a function's copies of its deferred statements
+// (kMaxDeferNodes, kMaxDeferLoops), and a JSON table's words.
 #include "Compile.h"
 
+#include "fminus/Config.h"   // FMINUS_HAS_JSON
 #include "support/DeepStack.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -39,6 +42,16 @@ namespace
     std::string repeated(int count, const std::string& piece)
     {
         return repeated(count, [&](int) { return piece; });
+    }
+
+    // Modules M0, a float, to M<count>, each of `fields` of the one before.
+    std::string doubled(int count, int fields)
+    {
+        return "module M0 { float v; };\n" + repeated(count, [&](int i) {
+                   return "module M" + std::to_string(i + 1) + " { " + repeated(fields, [&](int f) {
+                              return "M" + std::to_string(i) + " " + static_cast<char>('a' + f) + "; ";
+                          }) + "};\n";
+               });
     }
 
     std::string at(const std::string& before)   // where what follows `before`, a program's first line, is
@@ -187,6 +200,68 @@ TEST_CASE("a deep tree is printed whole, and a label's statement counts", "[nest
     CHECK(text.contains(repeated(3000, "(! ") + "x" + std::string(3000, ')')));
     CHECK(program->functions[0].body[0].depth == 3002);   // the switch, its labels, the return
 }
+
+TEST_CASE("the deferred statements' copies in a function have an end", "[nesting][defer]")
+{
+    const std::string tooMany = ": error: too many copies of deferred statements in 'f': each exit of a block has its "
+                                "own, and these have ";
+
+    // Each loop's body defers the next, and leaves it at three places: 3^n copies of the innermost, whose loops LLVM
+    // takes a tenth of a second for at 6 deep, and half a minute at 8.
+    const auto nested = [](int depth) {
+        return "void f(int* a, int n) { "
+               + repeated(depth, "for (int i = 0; i < n; ++i) { defer { ") + "a[0] += 1; "
+               + repeated(depth, "} if (a[1] < n) continue; if (a[1] > n) break; } ") + "}";
+    };
+    std::string errors;
+    for (const int depth : {3, 6})
+    {
+        auto jit = compile(nested(depth), &errors);
+        INFO(errors);
+        REQUIRE(jit);
+        int a[2] = {0, 2};
+        lookup<void(int*, int)>(*jit, "f")(a, 2);
+        CHECK(a[0] == 1 << depth);
+    }
+    for (const int depth : {8, 9, 40})
+    {
+        CAPTURE(depth);
+        CHECK(errorsOf(nested(depth)).ends_with(tooMany + "too many loops in all\n"));
+    }
+
+    // Copies without a loop are counted by what they hold, their expressions too: a sum of 1000 terms at each of the
+    // 3^n exits of n switches, and 400 deferred statements at each of 1000 returns.
+    const auto switches = [](int depth, int terms) {
+        return "void f(int* a, int n) { " + repeated(depth, "switch (n) { default: { defer { ") + "a[0] += 1"
+               + repeated(terms, " + a[2]") + "; "
+               + repeated(depth, "} if (a[1] < n) break; if (a[1] > n) break; } } ") + "}";
+    };
+    const std::string nodes = tooMany + "more than 1048576 statements and expressions in all\n";
+    auto jit = compile(switches(7, 0), &errors);
+    INFO(errors);
+    REQUIRE(jit);
+    int a[3] = {0, 2, 0};
+    lookup<void(int*, int)>(*jit, "f")(a, 2);
+    CHECK(a[0] == 1);
+    CHECK(errorsOf(switches(5, 1000)).ends_with(nodes));
+    CHECK(errorsOf(switches(20, 0)).ends_with(nodes));
+    CHECK(errorsOf("void f(int* a, int n) { " + repeated(400, "defer a[0] += n; ")
+                   + repeated(1000, "if (*a == n) return; ") + "}")
+              .ends_with(nodes));
+}
+
+#if FMINUS_HAS_JSON
+TEST_CASE("a table of a module's fields has an end", "[nesting][json]")
+{
+    // Each module holds four of the one before: 4^11 floats, each a field of json_read's table by its own path.
+    std::string errors;
+    CHECK(compile(doubled(4, 4) + "bool f(json_doc d, M4* m) { return json_read(d, \"\", m); }\n", &errors) != nullptr);
+    CHECK(errors.empty());
+    CHECK(errorsOf(doubled(11, 4) + "bool f(json_doc d, M11* m) { return json_read(d, \"\", m); }\n")
+          == "test.fm:13:37: error: 'json_read' cannot fill 'M11': the fields of its modules, each module's again "
+             "wherever one is, make a table of more than 2^20 words, the most it may have\n");
+}
+#endif
 
 TEST_CASE("work on the deep stack gives its result, or its exception, in the caller's floating-point mode", "[nesting]")
 {

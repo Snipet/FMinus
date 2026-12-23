@@ -141,6 +141,14 @@ namespace fminus::ir::detail
             llvm::Function* function = builder_.GetInsertBlock()->getParent();
             builder_.SetInsertPoint(llvm::BasicBlock::Create(module_.getContext(), "unreachable", function));
         }
+        if (relowering_ > 0)
+        {
+            ++deferCopies_.nodes;
+            if (std::holds_alternative<ast::WhileStmt>(stmt.node) || std::holds_alternative<ast::ForStmt>(stmt.node)
+                || std::holds_alternative<ast::ParallelForStmt>(stmt.node)
+                || std::holds_alternative<ast::ServeStmt>(stmt.node))
+                deferCopies_.loops += relowering_;
+        }
         std::visit(Overloaded{
                        [&](const ast::DeclStmt& decl) { declareVariable(stmt.location, decl); },
                        [&](const ast::ExprStmt& statement) { lower(*statement.expr); },
@@ -298,6 +306,12 @@ namespace fminus::ir::detail
         if (deferred.within != nullptr)
         {
             lowerWithinEnd(deferred);
+            return;
+        }
+        if (deferCopies_.nodes > kMaxDeferNodes || deferCopies_.loops > kMaxDeferLoops)
+        {
+            if (!deferCopies_.tooMany)   // define() reports it: an error here is one of a copy's, dropped below
+                deferCopies_.tooMany = deferred.location;
             return;
         }
         const bool again = !deferLowered_.insert(deferred.statement).second;

@@ -42,6 +42,8 @@ namespace fminus::ir::detail
     // p[i] or *p is where it is, a pointer formed, which may be one past an array's end (Bounds.cpp).
     std::optional<Lowering::LValue> Lowering::lvalue(const ast::Expr& expr, SourceLocation location, bool address)
     {
+        if (relowering_ > 0)
+            ++deferCopies_.nodes;
         if (const auto* variable = std::get_if<ast::VariableExpr>(&expr.node))
         {
             const Binding* binding = find(variable->name);

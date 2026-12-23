@@ -251,7 +251,18 @@ is no error a compiler can report: it ends the process. 512 KB hold a sum of 730
   program works. The stack holds a chain of 400,000 to 700,000, whose compile, longer than linear in its length (30 s at
   60,000), takes hours to reach its end.
 
-A type holds 2^40 bytes at most (`kMaxTypeBytes`, `Lowering.h`), so that no size wraps.
+Three more limits keep a few lines from multiplying into more than a machine has:
+
+- A type holds 2^40 bytes at most (`kMaxTypeBytes`, `Lowering.h`), so that no size wraps.
+- A deferred statement is lowered at each exit of its block, so defers inside defers, each block with several exits,
+  multiply: three exits each, eight deep, are 6561 copies of the innermost, whose loops keep LLVM for half a minute, and
+  nine deep for more than a quarter of an hour. `Lowering::DeferCopies` counts what a function's copies hold: 2^20
+  statements and expressions at most (`kMaxDeferNodes`), for the memory they take, and 2048 loops (`kMaxDeferLoops`),
+  each counted once for every deferred statement around it that is a copy, for LLVM's time. Copies in copies so take
+  LLVM two seconds or so. What does not nest is as slow as its code written out: 30 deferred statements before
+  2000 returns, 60,000 copies, take 11 s, and the most the first limit lets through about a minute.
+- A JSON table has a module's fields once for each place the module is, so modules of modules multiply: 2^20 words at
+  most (`kMostShapeWords`, `Shapes.cpp`).
 
 ## Scanning: `frontend/Lexer.l`
 
