@@ -1,12 +1,16 @@
 // src/jit/Jit.cpp
 #include "jit/Jit.h"
 
+#include "opt/LongChains.h"
+#include "opt/StackGuard.h"
+#include "support/DeepStack.h"
 #include "support/HostTarget.h"
 #include "support/JitRuntime.h"
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ExecutionEngine/JITEventListener.h>
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
+#include <llvm/ExecutionEngine/Orc/CompileUtils.h>
 #include <llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
@@ -39,6 +43,7 @@ namespace fminus::jit
         std::vector<Jit::Code> linked;
         std::map<const void*, std::vector<Jit::Code>> pending;   // a JITLink link's, until it is emitted (or fails)
         Jit::Inlined inlined;                                    // by function (Jit::recordInlining)
+        std::string refused;   // why a module's code was refused (opt::TooMuchStack), for its symbols' look-ups
 
         // A symbol's name as its module has it, or nothing for one that is none of the module's: a name without the
         // prefix (an assembler's label, macOS's ltmp0), an ELF object's local label (.L) or mapping symbol ($x).
@@ -214,6 +219,32 @@ namespace fminus::jit
         private:
             std::shared_ptr<CodeLog> log_;
         };
+
+        // LLJIT's compiler of a module to an object, on a stack of its own (support/DeepStack.h): instruction
+        // selection recurses.
+        class Compiler final : public llvm::orc::TMOwningSimpleCompiler
+        {
+        public:
+            // `machine` is the one `owned` holds, which the base class keeps to itself.
+            Compiler(std::unique_ptr<llvm::TargetMachine> owned, llvm::TargetMachine& machine)
+                : TMOwningSimpleCompiler(std::move(owned)), machine_(machine)
+            {
+            }
+
+            llvm::Expected<CompileResult> operator()(llvm::Module& module) override
+            {
+                const opt::PlainCode plain(module, machine_);
+                auto object = onDeepStack([&] { return TMOwningSimpleCompiler::operator()(module); });
+                if (!object)
+                    return object;
+                if (llvm::Error error = plain.error())
+                    return error;
+                return object;
+            }
+
+        private:
+            llvm::TargetMachine& machine_;
+        };
     } // namespace
 
     llvm::Expected<std::unique_ptr<Jit>> Jit::create(llvm::OptimizationLevel level, Modules modules, Linker linker)
@@ -229,6 +260,15 @@ namespace fminus::jit
         const bool coff = builder->getTargetTriple().isOSBinFormatCOFF();
         llvm::orc::LLJITBuilder jitBuilder;
         jitBuilder.setJITTargetMachineBuilder(std::move(*builder));
+        jitBuilder.setCompileFunctionCreator(
+            [](llvm::orc::JITTargetMachineBuilder target)
+                -> llvm::Expected<std::unique_ptr<llvm::orc::IRCompileLayer::IRCompiler>> {
+                auto targetMachine = target.createTargetMachine();
+                if (!targetMachine)
+                    return targetMachine.takeError();
+                llvm::TargetMachine& machine = **targetMachine;
+                return std::make_unique<Compiler>(std::move(*targetMachine), machine);
+            });
         if (linker == Linker::RuntimeDyld)   // as LLJIT makes Windows' (LLJIT::createObjectLinkingLayer)
             jitBuilder.setObjectLinkingLayerCreator(
                 [coff](llvm::orc::ExecutionSession& session,
@@ -251,6 +291,14 @@ namespace fminus::jit
         jit->machine_ = std::move(*machine);
         jit->log_ = std::make_shared<CodeLog>();
         jit->log_->prefix = (*lljit)->getDataLayout().getGlobalPrefix();
+        // LLJIT hands the session a module's error, and a look-up of its symbols only that they failed. The words of
+        // ours are for the look-up; any other goes where the session's own reporter would put it.
+        (*lljit)->getExecutionSession().setErrorReporter([log = jit->log_](llvm::Error error) {
+            if (!error.isA<opt::TooMuchStack>())
+                return llvm::logAllUnhandledErrors(std::move(error), llvm::errs(), "JIT session error: ");
+            const std::lock_guard<std::mutex> lock(log->mutex);
+            log->refused = llvm::toString(std::move(error));
+        });
         llvm::orc::ObjectLayer& layer = (*lljit)->getObjLinkingLayer();
         if (auto* linking = llvm::dyn_cast<llvm::orc::ObjectLinkingLayer>(&layer))
             linking->addPlugin(std::make_shared<LinkedCode>(jit->log_));
@@ -288,10 +336,31 @@ namespace fminus::jit
         return jit_->addIRModule(llvm::orc::ThreadSafeModule(std::move(module), std::move(context)));
     }
 
+    // The optimiser and the code generator each go to a deep stack themselves. The rest stays on this thread, as LLJIT
+    // asks the dynamic loader for the process's symbols (dlsym), whose lock the caller may have: a library's static
+    // object that compiles a program as dlopen makes it. Another thread's dlsym would wait for that lock, and the
+    // caller for the thread.
     llvm::Expected<llvm::orc::ExecutorAddr> Jit::lookup(llvm::StringRef name)
     {
-        return jit_->lookup(name);
+        auto found = jit_->lookup(name);
+        if (found)
+            return found;
+        const std::lock_guard<std::mutex> lock(log_->mutex);
+        if (log_->refused.empty())
+            return found;
+        llvm::consumeError(found.takeError());
+        return llvm::createStringError(log_->refused);
     }
+
+    namespace
+    {
+        // The function whose code `name` is: a body the stack guard made apart is its function's (opt/StackGuard.h).
+        std::string ownerOf(llvm::StringRef name)
+        {
+            name.consume_back(opt::kStackBodySuffix);
+            return name.str();
+        }
+    } // namespace
 
     std::vector<Jit::Code> Jit::code() const
     {
@@ -299,9 +368,17 @@ namespace fminus::jit
         {
             const std::lock_guard<std::mutex> lock(log_->mutex);
             code = log_->linked;
+            std::set<std::string> apart;   // the functions whose body is code of its own, "f.stack" (ownerOf)
+            for (const Code& function : code)
+            {
+                if (const std::string owner = ownerOf(function.name); owner != function.name)
+                    apart.insert(owner);
+            }
             for (Code& function : code)
             {
-                if (const auto found = log_->inlined.find(function.name); found != log_->inlined.end())
+                if (apart.contains(function.name))
+                    continue;   // it checks and calls its body, and what was inlined is there
+                if (const auto found = log_->inlined.find(ownerOf(function.name)); found != log_->inlined.end())
                     function.inlined = found->second;
             }
         }
@@ -318,15 +395,18 @@ namespace fminus::jit
         {
             if (function.isDeclaration())
                 continue;
-            auto& callees = calls[function.getName().str()];
+            const std::string owner = ownerOf(function.getName());
+            auto& callees = calls[owner];
             for (const llvm::BasicBlock& block : function)
             {
                 for (const llvm::Instruction& instruction : block)
                 {
                     const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
                     const llvm::Function* callee = call != nullptr ? call->getCalledFunction() : nullptr;
-                    if (callee != nullptr && callee != &function && !callee->isDeclaration())
-                        ++callees[callee->getName().str()];
+                    if (callee == nullptr || callee->isDeclaration())
+                        continue;
+                    if (std::string called = ownerOf(callee->getName()); called != owner)
+                        ++callees[std::move(called)];
                 }
             }
         }

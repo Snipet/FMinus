@@ -42,6 +42,8 @@ namespace fminus::ir::detail
     // p[i] or *p is where it is, a pointer formed, which may be one past an array's end (Bounds.cpp).
     std::optional<Lowering::LValue> Lowering::lvalue(const ast::Expr& expr, SourceLocation location, bool address)
     {
+        if (relowering_ > 0)
+            ++deferCopies_.nodes;
         if (const auto* variable = std::get_if<ast::VariableExpr>(&expr.node))
         {
             const Binding* binding = find(variable->name);
@@ -204,6 +206,42 @@ namespace fminus::ir::detail
         return base;
     }
 
+    // `index`, an int or a bool, as the i64 a GEP takes, named `name`: a sext of the int. Where an int wraps (wraps_,
+    // Lowering.h), the + - and * the index is written with do not: they are worked out in 64 bits, so p[i + k] is the
+    // element i + k whatever the two are, and LLVM sees that i counts elements one at a time, as nsw tells it
+    // otherwise. (Wrapping, a loop's in[i + j] kept a sext in every iteration, and a FIR took a quarter longer.) Only
+    // what is written there: an int a variable holds, or that is stored in one on the way (p[h *= k], p[++i]), is what
+    // it wrapped to, as the program sees it. The 64 bits hold every sum, and every product of two ints; they carry no
+    // nsw, since a sum of such products may pass them, and then wraps too.
+    llvm::Value* Lowering::widened(SourceLocation location, const Value& index, const char* name)
+    {
+        return widened(convert(index, ast::Type::Int, location, Use::Initializing), index.written, name);
+    }
+
+    // The same of `value`, an int, and of `written`, the expression it is the value of, or null when that is not known.
+    // The operator's instruction has its two operands, as ints, for the 64 bits to start from (an operator on constants
+    // has none: it is a constant, folded as an int).
+    llvm::Value* Lowering::widened(llvm::Value* value, const ast::Expr* written, const char* name)
+    {
+        const auto* whole = wraps_ && written != nullptr ? llvm::dyn_cast<llvm::BinaryOperator>(value) : nullptr;
+        if (whole != nullptr)
+        {
+            const auto* unary = std::get_if<ast::UnaryExpr>(&written->node);
+            const auto* binary = std::get_if<ast::BinaryExpr>(&written->node);
+            if (unary != nullptr && unary->op == ast::UnaryOp::Negate)   // 0 - x
+                return builder_.CreateNeg(widened(whole->getOperand(1), unary->operand.get(), name), name);
+            if (binary != nullptr
+                && (binary->op == ast::BinaryOp::Add || binary->op == ast::BinaryOp::Subtract
+                    || binary->op == ast::BinaryOp::Multiply))
+            {
+                llvm::Value* lhs = widened(whole->getOperand(0), binary->lhs.get(), name);
+                llvm::Value* rhs = widened(whole->getOperand(1), binary->rhs.get(), name);
+                return builder_.CreateBinOp(whole->getOpcode(), lhs, rhs, name);
+            }
+        }
+        return builder_.CreateSExt(value, builder_.getInt64Ty(), name);
+    }
+
     // The element `pointer` points to (*p), or the index-th from it (p[i]): its address, and its type, const when
     // the pointer's is a const T*. Nothing for a pointer to what FMinus cannot point to (its declaration reported
     // that). A pointer to a row, what a 2-D array's name stands for, gives the row, an array (which a read makes a
@@ -231,10 +269,7 @@ namespace fminus::ir::detail
         llvm::Value* at = pointer.ir;
         llvm::Value* offset = nullptr;
         if (index)
-        {
-            offset = convert(*index, ast::Type::Int, location, Use::Initializing);   // a bool: 0 or 1
-            offset = builder_.CreateSExt(offset, builder_.getInt64Ty(), "idxprom");
-        }
+            offset = widened(location, *index, "idxprom");   // a bool: 0 or 1
         const Extent* extent = nullptr;
         if (pointer.extent != nullptr)
         {
@@ -715,8 +750,7 @@ namespace fminus::ir::detail
         // of strings'.
         if (!ast::canPointTo(pointer.type.pointee) && !ast::hasRows(pointer.type) && !ast::pointsToView(pointer.type))
             return recovery(pointer.type);   // its declaration reported it
-        llvm::Value* index = builder_.CreateSExt(convert(offset, ast::Type::Int, location, Use::Initializing),
-                                                 builder_.getInt64Ty(), "idx.ext");
+        llvm::Value* index = widened(location, offset, "idx.ext");
         if (op == ast::BinaryOp::Subtract)
             index = builder_.CreateNeg(index, "idx.neg");
         const Extent* extent = nullptr;

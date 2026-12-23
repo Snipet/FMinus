@@ -7,8 +7,10 @@
 //     passes through some cycle's header from inside that cycle, so no path can go round for ever uncounted;
 //   - it can call itself again through its calls, and through the functions it hands a runtime function (a parallel
 //     region's body, which fminus_rt_parallel_for runs). Its entry counts one, so a recursion that runs long without a
-//     loop runs out too (and one that would run out of stack first, if the budget is the smaller).
-// A function may stop when it counts, or calls a function that may stop (directly, or by handing it to a runtime
+//     loop runs out too.
+// A function that can call itself again, or whose locals are large, also checks that its thread's stack has room,
+// before it counts anything (opt/StackGuard.h, whose checks go in once a function's counts have). A function may stop
+// when it counts, checks its stack, or calls a function that may stop (directly, or by handing it to a runtime
 // function). Each one that may stop checks the flag after such a call, and returns at once if it is set. An indirect
 // call is not followed (opt/EarlyReturn.h, reachedFunctions): FMinus has no function pointers, and the only indirect
 // call it makes in the program is an entry point's call of its body under Denormals::Flush (ir/Denormals.cpp), whose
@@ -34,9 +36,12 @@
 //   ...
 //   budget.stop:                                     ; ran out: -1 for what is left, the flag set, and return
 //     store atomic i64 -1, ptr @fminus_rt_loop_budget monotonic, align 8
-//     store atomic i32 1, ptr getelementptr inbounds ({ i64, i32 }, ptr @fminus_rt_loop_budget, i32 0, i32 1)
+//     atomicrmw max ptr getelementptr inbounds ({ i64, i32, i64 }, ptr @fminus_rt_loop_budget, i32 0, i32 1), i32 1
 //         monotonic, align 4
 //     ret float 0.000000e+00
+//
+// The flag is set with a max so that a stack stop's, the greater, stands: a call that starts at the -1 it left (the
+// host's next without setLoopBudget, or a region's part) stops here for want of a budget, and is not why the first did.
 //
 // Before each return, and before each call of a function that may stop, it writes the count back to the budget, and
 // after such a call it checks the flag and reads the count again:
@@ -87,7 +92,11 @@
 #include "opt/LoopBudget.h"
 
 #include "opt/EarlyReturn.h"
+#include "opt/LongChains.h"
+#include "opt/StackGuard.h"
+#include "runtime/Runtime.h"
 
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -102,8 +111,10 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/GEPNoWrapFlags.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Module.h>
@@ -112,6 +123,7 @@
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
 #include <llvm/Transforms/Utils/ScalarEvolutionExpander.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -122,18 +134,12 @@ namespace fminus::opt
 {
     namespace
     {
-        // The budget's type, runtime/Runtime.h's fminus_rt_loop_budget_state: { int64_t left; int32_t stopped; }.
-        llvm::StructType* budgetType(llvm::LLVMContext& context)
-        {
-            return llvm::StructType::get(llvm::Type::getInt64Ty(context), llvm::Type::getInt32Ty(context));
-        }
-
         struct Facts
         {
             bool done = false;         // changed already, by an earlier run of the pass (kLoopBudgetAttribute)
             bool cycles = false;       // has a cycle
             bool recursive = false;    // can call itself again
-            bool mayStop = false;      // counts, or calls a function that may stop
+            bool mayStop = false;      // counts, checks its stack, or calls a function that may stop
             bool concurrent = false;   // may run on a parallel region's threads: handed to a runtime function, or
                                        // reached from one that is
             llvm::SmallVector<llvm::Function*, 8> reaches;   // the functions its calls run, with repeats
@@ -168,6 +174,35 @@ namespace fminus::opt
             return false;
         }
 
+        // `functions`, each after those that its calls run, but for those that can call it back.
+        std::vector<llvm::Function*> calleesFirst(llvm::ArrayRef<llvm::Function*> functions,
+                                                  const llvm::DenseMap<llvm::Function*, Facts>& facts)
+        {
+            std::vector<llvm::Function*> order;
+            llvm::SmallPtrSet<llvm::Function*, 16> seen;
+            for (llvm::Function* root : functions)
+            {
+                if (!seen.insert(root).second)
+                    continue;
+                llvm::SmallVector<std::pair<llvm::Function*, std::size_t>, 16> path{{root, 0}};
+                while (!path.empty())
+                {
+                    auto& [function, next] = path.back();
+                    const auto& callees = facts.at(function).reaches;
+                    if (next == callees.size())
+                    {
+                        order.push_back(function);
+                        path.pop_back();
+                        continue;
+                    }
+                    llvm::Function* callee = callees[next++];
+                    if (facts.contains(callee) && seen.insert(callee).second)
+                        path.emplace_back(callee, 0);
+                }
+            }
+            return order;
+        }
+
         // One function's changes (the top of this file).
         class Instrument
         {
@@ -182,7 +217,7 @@ namespace fminus::opt
                 , i32_(llvm::Type::getInt32Ty(context_))
                 , left_(&budget)
                 , stopped_(llvm::ConstantExpr::getInBoundsGetElementPtr(
-                      budgetType(context_), &budget,
+                      loopBudgetType(context_), &budget,
                       llvm::ArrayRef<llvm::Constant*>{llvm::ConstantInt::get(i32_, 0), llvm::ConstantInt::get(i32_, 1)}))
                 , unlikely_(llvm::MDBuilder(context_).createUnlikelyBranchWeights())
             {
@@ -227,12 +262,12 @@ namespace fminus::opt
                 }
 
                 // A loop with a count counts it before it starts; any other cycle counts one at each branch back.
-                for (const auto& [preheader, header, count] : charges_)
+                for (const auto& [preheader, header, count, assumed] : charges_)
                 {
                     const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(count);
                     if (constant != nullptr && constant->isZero())
                         continue;   // it never branches back
-                    countDown(preheader->getTerminator(), header, count);
+                    countDown(preheader->getTerminator(), header, count, assumed);
                 }
                 for (const auto& [header, latches] : backs_)
                 {
@@ -334,13 +369,26 @@ namespace fminus::opt
             // voices, a sample at a time, took 9% longer) and splits a vectorised loop's one block in two, which the
             // code generator schedules worse (a loop of tanhf, 9% longer). The count is what the loop will take: its
             // exits all have counts (one that leaves on a condition of the data, a `break`, has none), and the
-            // optimiser's loops follow it (the vectoriser's trip count, IndVarSimplify's exit test). What it cannot
-            // be is a loop that runs for ever only through undefined behaviour, an int that overflows past its end,
-            // since C lets the optimiser assume that never happens: such a loop is charged the count it was assumed
-            // to have. A count that is not cheap to compute where the loop starts (one that changes with an outer
-            // loop's iteration, a triangle's inner loop, or a long expression) counts a branch at a time instead.
+            // optimiser's loops follow it (the vectoriser's trip count, IndVarSimplify's exit test). A count that is
+            // not cheap to compute where the loop starts (one that changes with an outer loop's iteration, a triangle's
+            // inner loop, or a long expression) counts a branch at a time instead.
+            //
+            // A count must not rest on what C leaves undefined, or a loop that steps past its end would be charged what
+            // it was assumed to take, once, and run for ever. An int wraps in a program with the budget (ir/Lowering.h,
+            // wraps_), so `for (int i = 7; i != 0; i -= 2)` has no count, or the one it takes to come round to it. A
+            // pointer is assumed to stay in its array (its GEPs' flags), so that `for (const float* q = p; q != p + 7;
+            // q += 2)` has one that it does not keep. So the counts are worked out without the GEPs' flags; a loop that
+            // then has none counts a branch back at a time, and where it has one with them, it must have as much left
+            // before it starts too: a loop up to an end below its start stops there, not once it has written its way
+            // through memory. IR written by hand whose integer arithmetic is nsw is charged the count it is assumed to
+            // have.
+            //
+            // A function with a chain of values too long for LLVM (opt/LongChains.h) is not asked for counts:
+            // ScalarEvolution goes down the chain that a loop's end is computed from by recursion, and may run out of
+            // the compiler's stack. Its loops all count a branch back at a time, as at -O0.
             void plan()
             {
+                const bool asks = !leftAlone(function_);
                 llvm::DominatorTree tree(function_);
                 llvm::LoopInfo loops(tree);
                 for (llvm::Loop* loop : loops.getLoopsInPreorder())
@@ -350,6 +398,16 @@ namespace fminus::opt
                 }
                 llvm::CycleInfo cycles;
                 cycles.compute(function_);
+                std::vector<std::pair<llvm::GetElementPtrInst*, llvm::GEPNoWrapFlags>> addresses;
+                for (llvm::Instruction& instruction : llvm::instructions(function_))
+                {
+                    auto* address = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction);
+                    if (address == nullptr || address->getNoWrapFlags() == llvm::GEPNoWrapFlags::none())
+                        continue;
+                    addresses.emplace_back(address, address->getNoWrapFlags());
+                    address->setNoWrapFlags(llvm::GEPNoWrapFlags::none());
+                }
+                std::vector<llvm::Loop*> uncounted;
                 llvm::AssumptionCache assumptions(function_);
                 llvm::TargetLibraryInfoImpl libraryInfo(function_.getParent()->getTargetTriple());
                 llvm::TargetLibraryInfo library(libraryInfo, &function_);
@@ -363,13 +421,14 @@ namespace fminus::opt
                     work.append(cycle->children().begin(), cycle->children().end());
                     llvm::BasicBlock* header = cycle->getHeader();
                     llvm::Loop* loop = cycle->isReducible() ? loops.getLoopFor(header) : nullptr;
-                    if (loop != nullptr && loop->getHeader() == header)
+                    if (asks && loop != nullptr && loop->getHeader() == header)
                     {
                         if (llvm::Value* count = countOf(*loop, evolution, expander))
                         {
-                            charges_.push_back({loop->getLoopPreheader(), header, count});
+                            charges_.push_back({loop->getLoopPreheader(), header, count, false});
                             continue;
                         }
+                        uncounted.push_back(loop);
                     }
                     llvm::SmallVector<llvm::BasicBlock*, 4> latches;
                     for (llvm::BasicBlock* pred : llvm::predecessors(header))
@@ -378,6 +437,17 @@ namespace fminus::opt
                             latches.push_back(pred);
                     }
                     backs_.emplace_back(header, std::move(latches));
+                }
+                for (const auto& [address, flags] : addresses)
+                    address->setNoWrapFlags(flags);
+                if (addresses.empty() || uncounted.empty())
+                    return;
+                llvm::ScalarEvolution assuming(function_, library, assumptions, tree, loops);
+                llvm::SCEVExpander assumed(assuming, "budget.assumed", false);
+                for (llvm::Loop* loop : uncounted)
+                {
+                    if (llvm::Value* count = countOf(*loop, assuming, assumed))
+                        charges_.push_back({loop->getLoopPreheader(), loop->getHeader(), count, true});
                 }
             }
 
@@ -408,12 +478,13 @@ namespace fminus::opt
             }
 
             // Replaces `branch`, an unconditional branch to `next`, by a count of `count` (an i64), and a branch to
-            // the stop when the count goes below zero.
-            void countDown(llvm::Instruction* branch, llvm::BasicBlock* next, llvm::Value* count)
+            // the stop when the count goes below zero; `only` checks that it would not, and takes nothing.
+            void countDown(llvm::Instruction* branch, llvm::BasicBlock* next, llvm::Value* count, bool only = false)
             {
                 llvm::IRBuilder<> at(branch);
                 llvm::Value* left = at.CreateSub(at.CreateLoad(i64_, slot_), count, "budget.left");
-                at.CreateStore(left, slot_);
+                if (!only)
+                    at.CreateStore(left, slot_);
                 llvm::Value* out = at.CreateICmpSLT(left, llvm::ConstantInt::get(i64_, 0), "budget.out");
                 at.CreateCondBr(out, stopBlock(), next, unlikely_);
                 branch->eraseFromParent();
@@ -431,9 +502,11 @@ namespace fminus::opt
                 llvm::StoreInst* out =
                     at.CreateAlignedStore(llvm::ConstantInt::getSigned(i64_, -1), left_, llvm::Align(8));
                 out->setAtomic(llvm::AtomicOrdering::Monotonic);
-                llvm::StoreInst* raise =
-                    at.CreateAlignedStore(llvm::ConstantInt::get(i32_, 1), stopped_, llvm::Align(4));
-                raise->setAtomic(llvm::AtomicOrdering::Monotonic);
+                // Not over what a call the stack stopped says (runtime::kStoppedByStack is the greater), whose -1 may
+                // be what brings this one here.
+                at.CreateAtomicRMW(llvm::AtomicRMWInst::Max, stopped_,
+                                   llvm::ConstantInt::get(i32_, runtime::kStoppedByBudget), llvm::MaybeAlign(4),
+                                   llvm::AtomicOrdering::Monotonic);
                 returnEarly(at, function_);
                 return stop_;
             }
@@ -462,17 +535,26 @@ namespace fminus::opt
             llvm::BasicBlock* stop_ = nullptr;
             llvm::BasicBlock* unwind_ = nullptr;
             // What plan() found: the loops charged their count before they start (the preheader, the header and the
-            // count), and the cycles counted a branch back at a time (the header, and the blocks that branch back).
+            // count), and the cycles counted a branch back at a time (the header, and the blocks that branch back). A
+            // count that rests on what C leaves undefined (`assumed`) is checked there and not charged, and its loop is
+            // one of the others too.
             struct Charge
             {
                 llvm::BasicBlock* preheader;
                 llvm::BasicBlock* header;
                 llvm::Value* count;
+                bool assumed;
             };
             std::vector<Charge> charges_;
             std::vector<std::pair<llvm::BasicBlock*, llvm::SmallVector<llvm::BasicBlock*, 4>>> backs_;
         };
     } // namespace
+
+    llvm::StructType* loopBudgetType(llvm::LLVMContext& context)
+    {
+        return llvm::StructType::get(llvm::Type::getInt64Ty(context), llvm::Type::getInt32Ty(context),
+                                     llvm::Type::getInt64Ty(context));
+    }
 
     llvm::GlobalVariable* loopBudgetGlobal(llvm::Module& module)
     {
@@ -482,11 +564,12 @@ namespace fminus::opt
         // Unlimited until the host sets it (Program::setLoopBudget), so that a program runs as it would without the
         // budget until then.
         llvm::Constant* unlimited = llvm::ConstantStruct::get(
-            budgetType(context),
+            loopBudgetType(context),
             {llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), std::numeric_limits<std::int64_t>::max()),
-             llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0)});
-        auto* budget = new llvm::GlobalVariable(module, budgetType(context), false, llvm::GlobalValue::ExternalLinkage,
-                                                unlimited, kLoopBudgetSymbol);
+             llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 0),
+             llvm::ConstantInt::getSigned(llvm::Type::getInt64Ty(context), runtime::kNoStackWindow)});
+        auto* budget = new llvm::GlobalVariable(module, loopBudgetType(context), false,
+                                                llvm::GlobalValue::ExternalLinkage, unlimited, kLoopBudgetSymbol);
         budget->setAlignment(llvm::Align(8));
         budget->setDSOLocal(true);   // the program's own: reached directly, not through a GOT
         return budget;
@@ -551,20 +634,26 @@ namespace fminus::opt
             found->second.concurrent = true;
             work.append(found->second.reaches.begin(), found->second.reaches.end());
         }
-        for (bool grew = true; grew;)
+        // Each function after those it calls: which of them may stop is known by then, and so is how much stack a call
+        // of each takes, with the pass's changes in it (opt/StackGuard.h). One that checks its stack may stop too. (Of
+        // two that call each other, each can call itself again, and counts.)
+        StackGuard stack(module, *machine_, optimised_);
+        for (llvm::Function* function : calleesFirst(order, facts))
         {
-            grew = false;
-            for (llvm::Function* function : order)
-            {
-                Facts& these = facts[function];
-                if (these.mayStop)
-                    continue;
-                these.mayStop = llvm::any_of(these.reaches, [&](llvm::Function* callee) {
-                    const auto found = facts.find(callee);
-                    return found != facts.end() && found->second.mayStop;
-                });
-                grew = grew || these.mayStop;
-            }
+            Facts& these = facts[function];
+            if (these.done)
+                continue;
+            these.mayStop = these.mayStop || llvm::any_of(these.reaches, [&](llvm::Function* callee) {
+                const auto found = facts.find(callee);
+                return found != facts.end() && found->second.mayStop;
+            });
+            if (these.mayStop)
+                Instrument(*function, these, facts, *budget).run();
+            stack.count(*function, these.reaches, these.recursive);
+            if (these.mayStop || !stack.guards(*function))
+                continue;
+            these.mayStop = true;
+            Instrument(*function, these, facts, *budget).run();   // it counts nothing, and no call in it may stop
         }
 
         // Every call of a function that may stop, wherever it is (the host's own functions' too), promises no more of
@@ -588,10 +677,9 @@ namespace fminus::opt
         for (llvm::Function* function : order)
         {
             const Facts& these = facts[function];
-            if (!these.mayStop || these.done)
-                continue;
-            Instrument(*function, these, facts, *budget).run();
-            changed = true;
+            changed = changed || (these.mayStop && !these.done);
+            if (stack.guards(*function))
+                stack.add(*function, these.reaches, *budget);
         }
         return changed ? llvm::PreservedAnalyses::none() : llvm::PreservedAnalyses::all();
     }

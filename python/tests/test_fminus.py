@@ -393,6 +393,18 @@ class Safety(unittest.TestCase):
         program.set_loop_budget(1000)
         self.assertEqual(program.settle(4), 1.0)
 
+    def test_loop_budget_stack(self):
+        program = fminus.compile("float dive(int n) { return n <= 0 ? 0 : 1 + 0.5f * dive(n - 1); }", loop_budget=True)
+        program.set_loop_budget(10**12)
+        self.assertEqual(program.dive(100), 2.0)
+        self.assertFalse(program.stack_exceeded)
+        with self.assertRaisesRegex(fminus.LoopBudgetError, "'dive' ran out of stack"):
+            program.dive(10**9)
+        self.assertTrue(program.stack_exceeded)
+        self.assertTrue(program.loop_budget_exceeded)
+        program.set_loop_budget(1000)
+        self.assertFalse(program.stack_exceeded)
+
     def test_bounds_check(self):
         source = "float tap(int i) { float taps[16]; taps[i] = 1; return taps[i]; }"
         program = fminus.compile(source, bounds_check=True, file_name="taps.fm")

@@ -56,7 +56,8 @@ Each file states what it tests in its first line, then has a few helpers and the
   `WhenTest.cpp`, `WithinTest.cpp`'s errors, `JsonReadTest.cpp`, `JsonLiteralTest.cpp`, `HoleTest.cpp`'s and
   `DocumentTextTest.cpp`'s, and the
   compiler's own: `VersionTest.cpp`, `TbaaTest.cpp`, `ZeroInitTest.cpp`, `AttributeTest.cpp`, `DenormalTest.cpp`,
-  `LoopBudgetTest.cpp`, whose `compileAt` compiles at any level with the budget on or off, `BoundsCheckTest.cpp`,
+  `LoopBudgetTest.cpp`, whose `compileAt` compiles at any level with the budget on or off, `StackGuardTest.cpp`, whose
+  `onStack` runs a call on a thread with a stack of a chosen size, `BoundsCheckTest.cpp`,
   whose `compileAt` does the same with the bounds checks and keeps the checks' descriptions, and `CallThunkTest.cpp`,
   which makes thunks for its functions with `jit::callThunk`)
   parses, lowers and JIT-compiles at -O2, and returns the `Jit`, or null with the formatted errors; a program that
@@ -73,6 +74,9 @@ Each file states what it tests in its first line, then has a few helpers and the
   the math builtins (extending.md, recipe 15) through `ir::lower` alone too, as `fminus --emit obj` meets a program: the
   JIT would refuse a program's definition of a runtime symbol's name anyway.
 - `errorsOf(source)` returns the errors of a program that must fail.
+- A test of a deep program (`NestingTest.cpp`) runs what a host's thread runs on a small stack: `onSmallStack(work)`
+  (`tests/library/DeepProgramTest.cpp`) calls it on a thread with 512 KB. A stack overrun ends the test executable, so
+  try a new kind of nesting by hand first, with `bin/fminus` under `ulimit -s 512`.
 
 ```cpp
 TEST_CASE("operators have C's precedence and associativity", "[frontend]")
@@ -102,7 +106,9 @@ TEST_CASE("functions compute what they say", "[codegen]")
   progress), `[denormals]`, `[parallel]` (parallel regions, and `[runtime]` among them for the pool on its own),
   `[strict]` (the helpers of the wait-free proofs, `StrictModeTest.cpp`: below, "A wait-free proof"),
   `[ir]` (`Program::Options::keepIr`'s texts), `[budget]` (the loop budget: `LoopBudgetTest.cpp`, in the unit tests and
-  the library's), `[bounds]` (bounds checks: `BoundsCheckTest.cpp`, in both too), `[call]` (calls by name:
+  the library's), `[stack]` (what stops a call before its stack runs out: `StackGuardTest.cpp`, and a case in the
+  library's `LoopBudgetTest.cpp`), `[bounds]` (bounds checks: `BoundsCheckTest.cpp`, in both too), `[call]` (calls by
+  name:
   `CallThunkTest.cpp`'s thunks in the unit tests, and `CallTest.cpp`'s `Program::call` in the library's), `[profile]`
   (where the machine code is, for a sampling profiler: `CodeRangesTest.cpp`'s `Jit::code` through both linkers in the
   unit tests, and `ProfileTest.cpp`'s `Program::codeRanges` and a reference sampler in the library's), `[include]`
@@ -244,7 +250,9 @@ TEST_CASE("functions compute what they say", "[codegen]")
   callee that ran out, and the output is the same bit for bit within the budget. One test pins an optimiser choice on
   purpose: a stopped oscillator whose `phase` LICM kept in a register, never stored, which is the case the docs warn a
   host of. The budget is the program's global, `fminus_rt_loop_budget`: `lookup<fminus_rt_loop_budget_state>(*jit,
-  ...)` reads and writes it as a host does (`left` -1 or more, as `setLoopBudget` keeps it).
+  ...)` reads and writes it as a host does (`left` -1 or more, as `setLoopBudget` keeps it). A test of the stack makes
+  the stack: the main thread's differs by system (8 MB, or 1 MB on Windows), a frame's size by level and machine, so it
+  runs its call on a thread of its own, on a stack far larger or far smaller than what the call takes.
 - **Bounds checks** are a trap to the optimiser until the pass at the end makes them returns, so what a test of one can
   rely on at every level is what a trap gives: the call returns early, 0, the record holds the first failed check and
   its index, and nothing the source does after the failed access has happened (a write after the call,

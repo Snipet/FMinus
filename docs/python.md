@@ -235,9 +235,12 @@ none), and its `attributes`, each a record of a `name` (`"ui::unit"`) and its `a
 ## The safety options
 
 Both are the library's ([library.md](library.md), "Loop budget" and "Bounds checks"); from Python, a call they stop raises.
+In a program compiled with either, an `int` that overflows wraps, where C leaves it undefined.
 
 **`loop_budget=True`** counts the program's loops against a budget, and a call that runs out returns early and raises
-`fminus.LoopBudgetError`. Set the budget before each call it limits: what is left carries over.
+`fminus.LoopBudgetError`. Set the budget before each call it limits: what is left carries over. A call that would run
+out of its thread's stack, a recursion that never ends, stops and raises the same way, its message saying "ran out of
+stack", with `program.stack_exceeded` true.
 
 ```python
 program = fminus.compile("float settle(float x) { while (x > 1) x = x * 0.5f; return x; }", loop_budget=True)

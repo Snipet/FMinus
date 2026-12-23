@@ -272,6 +272,44 @@ TEST_CASE("codeRanges: the optimiser's inlining reads the same when compile() op
     }
 }
 
+TEST_CASE("codeRanges: with the loop budget, a function whose locals are large is its check and its body",
+          "[library][profile][budget]")
+{
+    const char* const source = "float shape(float x) { return x / (1.0f + x * x); }\n"
+                               "float render(float* out, int n) [[clang::nonblocking]]\n"
+                               "{\n"
+                               "    float a[50000];\n"   // 200 KB, more than a call may take unchecked
+                               "    for (int i = 0; i < n; ++i)\n"
+                               "        a[i] = shape(out[i]);\n"
+                               "    for (int i = 0; i < n; ++i)\n"
+                               "        out[i] = a[n - 1 - i];\n"
+                               "    return out[0];\n"
+                               "}\n";
+    for (const bool flush : {false, true})
+    {
+        INFO("flushing " << flush);
+        Program::Options options;
+        options.loopBudget = true;
+        if (flush)
+            options.denormals = Program::Denormals::Flush;
+        auto program = compiled(source, options);
+        const std::vector<Program::CodeRange> ranges = rangesOf(*program);
+        INFO(listed(ranges));
+        std::string errors;
+        const Program::CodeRange* entry = named(ranges, "render");
+        REQUIRE(entry != nullptr);
+        CHECK(entry->kind == Kind::EntryPoint);
+        CHECK(entry->function == "render");
+        CHECK(entry->inlined.empty());
+        CHECK(entry->address == program->address("render", errors));
+        const Program::CodeRange* body = named(ranges, flush ? "render.body.stack" : "render.stack");
+        REQUIRE(body != nullptr);
+        CHECK(body->kind == Kind::Function);
+        CHECK(body->function == "render");
+        CHECK(body->inlined == Names{"shape"});
+    }
+}
+
 TEST_CASE("codeRanges: a program whose code does not link has none, and says why; one with no functions has none",
           "[library][profile]")
 {

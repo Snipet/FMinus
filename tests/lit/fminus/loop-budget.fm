@@ -80,7 +80,7 @@ float main(float x)
     return spin(x);
 }
 
-// O0: @fminus_rt_loop_budget = dso_local global { i64, i32 } { i64 9223372036854775807, i32 0 }, align 8
+// O0: @fminus_rt_loop_budget = dso_local global { i64, i32, i64 } { i64 9223372036854775807, i32 0, i64 -9223372036854775808 }, align 8
 // O0-LABEL: define float @spin(float %x)
 // O0-SAME:    #[[COUNTS:[0-9]+]]
 // O0:         %budget.start = load atomic i64, ptr @fminus_rt_loop_budget monotonic, align 8
@@ -93,7 +93,7 @@ float main(float x)
 // O0-NEXT:    ret float
 // O0:       budget.stop:
 // O0-NEXT:    store atomic i64 -1, ptr @fminus_rt_loop_budget monotonic, align 8
-// O0-NEXT:    store atomic i32 1, ptr getelementptr inbounds ({ i64, i32 }, ptr @fminus_rt_loop_budget, i32 0, i32 1) monotonic, align 4
+// O0-NEXT:    atomicrmw max ptr getelementptr inbounds ({ i64, i32, i64 }, ptr @fminus_rt_loop_budget, i32 0, i32 1), i32 1 monotonic, align 4
 // O0-NEXT:    ret float 0.000000e+00
 // O0-LABEL: define i32 @calls(i32 %n, float %x)
 // O0:         %budget.start = load atomic i64, ptr @fminus_rt_loop_budget monotonic, align 8
@@ -102,7 +102,7 @@ float main(float x)
 // O0-NEXT:    br i1 %budget.out, label %budget.stop, label %budget.entered, !prof [[UNLIKELY]]
 // O0:         store atomic i64 %budget.left, ptr @fminus_rt_loop_budget monotonic, align 8
 // O0-NEXT:    %{{[0-9]+}} = call float @spin(float %{{.*}})
-// O0-NEXT:    %budget.stopped = load atomic i32, ptr getelementptr inbounds ({ i64, i32 }, ptr @fminus_rt_loop_budget, i32 0, i32 1) monotonic, align 4
+// O0-NEXT:    %budget.stopped = load atomic i32, ptr getelementptr inbounds ({ i64, i32, i64 }, ptr @fminus_rt_loop_budget, i32 0, i32 1) monotonic, align 4
 // O0-NEXT:    %[[STOPPED:[0-9]+]] = icmp ne i32 %budget.stopped, 0
 // O0-NEXT:    br i1 %[[STOPPED]], label %budget.unwind, label %[[NEXT:.*]], !prof [[UNLIKELY]]
 // O0:       [[NEXT]]:
@@ -122,7 +122,7 @@ float main(float x)
 // O0: [[UNLIKELY]] = !{!"branch_weights", i32 1, i32 {{[0-9]+}}}
 
 // At -O2 too, and a loop with a count is charged it in its preheader.
-// O2: @fminus_rt_loop_budget = dso_local {{.*}}global { i64, i32 } { i64 9223372036854775807, i32 0 }, align 8
+// O2: @fminus_rt_loop_budget = dso_local {{.*}}global { i64, i32, i64 } { i64 9223372036854775807, i32 0, i64 -9223372036854775808 }, align 8
 // O2-LABEL: define float @spin(float %x)
 // O2:         br i1 %budget.out, label %budget.stop, label %while.cond
 // O2-LABEL: define float @sum(float %n)

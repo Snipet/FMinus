@@ -34,11 +34,31 @@
 // A module's method is a function too, named as C++ qualifies it, whose first parameter is the instance it runs on:
 // `float tick(float x)` in `module OnePole` is function<float(void*, float)>("OnePole::tick", errors).
 //
-// Threads: compile(), and the first look-up of each function, run LLVM's optimiser and code generator on the calling
-// thread. They take milliseconds and allocate, so in a plugin they run off the audio thread, and the pointer is handed
-// over (an std::atomic does). Calling a JIT'd function is a plain call; mark the ones the audio thread calls
+// Threads: compile(), and the first look-up of each function, run LLVM's optimiser and code generator, and return when
+// they have. They take milliseconds and allocate, so in a plugin they run off the audio thread, and the pointer is
+// handed over (an std::atomic does). Calling a JIT'd function is a plain call; mark the ones the audio thread calls
 // [[clang::nonblocking]], and FMinus refuses any that could reach malloc, calloc or free. Different Programs may
 // compile and look up on different threads at once.
+//
+// The compiler's stack: a compiler recurses with a program's nesting, so that part of compile() and of the first
+// look-up runs on threads of FMinus's, each made for its part and gone when the call returns, whose stack is 256 MB
+// (address space, of which it touches what it uses, in a process that locks its memory too). The calling thread waits,
+// and its own stack may be small, whatever the program. Such a thread has the caller's floating-point mode, locale and
+// priority. What the host gives compile() to call, Options::include, is called on the calling thread, and the program's
+// code is linked there. A program that nests past the limits (256 brackets of a kind, 256 loops, 16384 levels of an
+// expression or of else ifs: docs/language.md) does not compile, and a function that computes one value from the last
+// more than 65536 times over, however flat, compiles unoptimised: when a call of a function of that program would then
+// need more than 64 KB of its thread's stack beside its arrays, compile() or the first look-up fails, and says so. The
+// compiler's stack is smaller in a process whose address space is limited (ulimit -v, on Linux): a quarter of what is
+// left at most. When the system has no thread to give, or under 256 MB are left, the compiler runs on the caller's.
+//
+// As the call waits for a new thread, never compile, or look a function up first, where the caller holds the dynamic
+// loader's lock: in Windows' DllMain, or in the constructor of a library's static object, which runs as the library
+// loads. A new thread may need that lock (on Windows each does, to begin), and the two would wait for ever. Compile
+// once the library has loaded, from a function the host calls.
+//
+// The program's stack is another matter: each call of the program runs on the stack of the thread that makes it, an
+// init's right after compile() too (setLoopBudget, below, says how much that thread should have left).
 //
 // A program's own threads: its parallel for loops and parallel { } blocks run on FMinus's pool, a thread for each core
 // but one, shared by every Program in the process. The first Program with a parallel region starts it when it
@@ -170,8 +190,8 @@ namespace fminus
         };
 
         // The file of `#include "name"` in the file named `from` (Options::fileName, or an IncludedFile's fileName),
-        // or nothing when there is none: the error "'name' file not found". It runs on the compiling thread, once for
-        // each #include read.
+        // or nothing when there is none: the error "'name' file not found". It runs on the thread that called
+        // compile(), once for each #include read.
         using IncludeResolver =
             std::function<std::optional<IncludedFile>(std::string_view name, std::string_view from)>;
 
@@ -186,8 +206,8 @@ namespace fminus
         //              Options::optimisation, FMinus's own passes among them. It is what fminus --emit ll prints for
         //              the same source and options, its file named as Options::fileName (optimisedIr).
         //   Both       Lowered and Optimised.
-        // To print the optimised IR, compile() runs the optimiser itself, on its calling thread, and the first look-up
-        // of a function then runs only the code generator. A text does not change once compile() has returned, so any
+        // To print the optimised IR, compile() runs the optimiser itself, and the first look-up of a function then runs
+        // only the code generator. A text does not change once compile() has returned, so any
         // thread may read it while the Program lives.
         enum class KeepIr
         {
@@ -363,11 +383,14 @@ namespace fminus
             KeepIr keepIr = KeepIr::None;
             // The loop budget, runaway-loop protection: the code counts its loops' iterations and its recursive calls
             // against a budget the host sets before each call (setLoopBudget, below), and a call that runs out returns
-            // early, with a flag the host reads (loopBudgetExceeded). Off, the default, the code is as it was.
+            // early, with a flag the host reads (loopBudgetExceeded); and so does one that would run out of its
+            // thread's stack (stackExceeded). An int that overflows wraps in such a program, where C leaves it
+            // undefined. Off, the default, the code is as it was.
             bool loopBudget = false;
             // Bounds checks, for development builds: every access whose array the compiler can see is checked against
             // the array's extent, and a call whose check fails returns early, with the check recorded for the host
-            // (boundsViolation, below). Off, the default, the code is as it was, and as fast.
+            // (boundsViolation, below). An int that overflows wraps, as with the loop budget. Off, the default, the
+            // code is as it was, and as fast.
             bool boundsCheck = false;
             // The network the program may reach through http_get and http_post, and where its http_listen may listen
             // (WebPolicy, above): none, and nowhere, by default.
@@ -389,7 +412,7 @@ namespace fminus
         Program& operator=(const Program&) = delete;
 
         // The function `name`, as a pointer of type Signature*, which must be its declaration's C type (above). It is
-        // compiled now, on this thread, if it has not been yet. nullptr, with `errors` set, when the program has no
+        // compiled now, if it has not been yet. nullptr, with `errors` set, when the program has no
         // such function.
         template <typename Signature>
         Signature* function(std::string_view name, std::string& errors)
@@ -560,6 +583,14 @@ namespace fminus
         // depends on the optimised code: a vectorised loop counts once a vector of samples, and a loop the optimiser
         // unrolled or removed counts what it became.
         //
+        // So that the budget stops every loop there is, the optimiser may assume nothing of one that C leaves
+        // undefined: that it ends, or that its ints do not overflow. An int wraps in a program with the budget, and a
+        // loop that steps past its end (`for (int i = 7; i != 0; i -= 2)`) is counted as it runs. Most loops cost what
+        // they did. One whose index is a sum that an int holds first (`const int at = i + j; ... in[at]`), or that a
+        // function is handed, takes an instruction an iteration more, tens of percent in an inner loop as light as a
+        // FIR's (in[i + j] takes none), and so may one that steps by what is no constant; one that steps by a constant
+        // above 1 and leaves by its test alone still vectorises (recipe 29).
+        //
         // A call that ran out leaves the instance and what it wrote of the output as the optimised code had them when
         // it stopped, which need not be any point of the source: the optimiser keeps a module's field in a register
         // through a loop and stores it after the loop, sinks and merges stores, so some of the call's writes may be
@@ -576,16 +607,32 @@ namespace fminus
         //   if (program->loopBudgetExceeded())            // it returned early: silence it, report it, and
         //       ...                                       // re-initialise the instance before the next call
         //
+        // The stack. A recursion that never ends, charged one a call, would run out of its thread's stack long before
+        // any budget, and a function whose local arrays are larger than what the stack has left as it starts; either
+        // would end the host. So a function that can call itself again, or whose locals, with those of the functions it
+        // calls, take more than 128 KB, checks that the stack has room where it starts, and a call without it stops as
+        // one that ran out of the budget does: early, through every caller, with loopBudgetExceeded() true, -1 left,
+        // and stackExceeded() true besides, which tells the two apart. 64 KB of the stack stays free below the
+        // program's own frames (128 KB on Windows), for what they call. A check is a load, a compare and a branch, and
+        // now and then a question to the system: where the calling thread's stack ends, which macOS and Windows answer
+        // without a lock, an allocation or a system call. Linux does not, so there setLoopBudget, called on the thread
+        // that then makes the call, takes the 128 KB below it as the call's, and only a call that goes deeper asks,
+        // once a thread (a parallel region's too: the pool's threads have asked before). Two threads that run one
+        // Program at once share what setLoopBudget says, so there each may ask, once, however shallow its call: a host
+        // whose audio threads do that on Linux gives each a Program of its own. A program with no such function has no
+        // check, whatever the host leaves it: a host's thread should have 192 KB of stack left where it calls a program
+        // (256 KB on Windows). A call on a stack that is not the thread's own (a coroutine's), or on Linux with another
+        // C library than glibc, is not stopped.
+        //
         // One budget a Program, which every thread that runs it shares. A parallel region's threads each count from
         // where their part starts, and write back what they have left as a minimum, so that what is left never goes up
         // during a call: each thread takes at most the budget, the region at most its thread count times it, and a
         // part that starts after one ran out stops at its first check. What is left after a region is the least any
-        // part left (the flag is what says one ran out). A loop that runs for ever only through undefined behaviour (an
-        // int that overflows past its end, which C lets the optimiser assume never happens) is charged the count the
-        // optimiser assumed. The program compiles with its machine code, as compile() returns (the first look-up of a
-        // function only finds it). Unlimited until the host sets it. Each of these is a relaxed atomic load or store,
-        // no allocation and no lock: the audio thread may call them. In a program compiled without the budget they
-        // read and write a budget nothing counts down, and loopBudgetExceeded() is false.
+        // part left (the flag is what says one ran out). The program compiles with its machine code, as compile()
+        // returns (the first look-up of a function only finds it). Unlimited until the host sets it. Each of these is a
+        // relaxed atomic load or store, no allocation and no lock: the audio thread may call them. In a program
+        // compiled without the budget they read and write a budget nothing counts down, and loopBudgetExceeded() is
+        // false.
         //
         // Sets the budget for the next call, `backEdges` branches back (a loop with a count is charged them all as it
         // starts; at 0 the first branch back stops the call; a negative budget is -1, which stops the call at its
@@ -593,12 +640,17 @@ namespace fminus
         // carries over to the next call.
         void setLoopBudget(std::int64_t backEdges) noexcept;
 
-        // What is left of the budget: what was set less what the calls since have taken; -1 once a call has run out
-        // (never less, so that however many calls follow without setLoopBudget, none of the program's counts wraps).
+        // What is left of the budget: what was set less what the calls since have taken; -1 once a call has run out, of
+        // the budget or of stack (never less, so that however many calls follow without setLoopBudget, none of the
+        // program's counts wraps).
         std::int64_t loopBudgetLeft() const noexcept;
 
-        // Whether a call since setLoopBudget ran out of the budget and returned early.
+        // Whether a call since setLoopBudget was stopped and returned early: it ran out of the budget, or of stack.
         bool loopBudgetExceeded() const noexcept;
+
+        // Whether what stopped it was the stack (above), not the budget: a recursion too deep, or local arrays too
+        // large.
+        bool stackExceeded() const noexcept;
 
         // Bounds checks (Options::boundsCheck), for development builds: an index outside its array reads or writes
         // whatever lies beside it (another field, the host's memory), which corrupts the host or crashes it, perhaps
@@ -639,8 +691,9 @@ namespace fminus
         // branch after each call of a function with checks that inlining leaves. The optimiser treats a failed check as
         // a trap until the last pass makes it a return, so a loop with one keeps a field it updates in memory, a store
         // each iteration (docs/extending.md, recipe 30, has the measurements), and a build with the checks computes
-        // what it would without them until a check fails. A build without them is the code it was. The program
-        // compiles with its machine code, as compile() returns (the first look-up of a function only finds it).
+        // what it would without them until a check fails. An int wraps in one, as with the loop budget and at the same
+        // cost, so that an index past the greatest int fails its check. A build without them is the code it was. The
+        // program compiles with its machine code, as compile() returns (the first look-up of a function only finds it).
         //
         // One record a Program, which every thread that runs it shares. While it holds a check, each function of the
         // program returns early as soon as a call it makes of a function with checks (or one that calls such a
@@ -855,7 +908,7 @@ namespace fminus
         // source. A host that keeps an instance across a recompile, knowing its layout is the same, passes it with the
         // new Program's Module.
         //
-        // Threads: callable() compiles, on the calling thread, the code that calls the function, the first time it is
+        // Threads: callable() compiles the code that calls the function, and returns when it has, the first time it is
         // asked for it: a thunk of a few instructions, which loads each argument as the function's parameter type and
         // calls it as C does, through the target's calling convention. That takes a millisecond or so, allocates and
         // takes the Program's lock (and compiles the program's code, if no function was looked up yet), so it runs off
@@ -871,15 +924,16 @@ namespace fminus
         //
         // The safety options apply as they do to a call through a pointer: in a program compiled with the loop budget
         // the call counts against it, and one that runs out returns early, Status::OutOfBudget, with
-        // loopBudgetExceeded() set; with bounds checks, a check that fails stops the call, Status::OutOfBounds, with
-        // boundsViolation() set. Each status is the Program's state after the call, so set the budget (setLoopBudget)
-        // and clear the record (clearBoundsViolation) before each call, and re-initialise an instance a stopped call
-        // ran on (the loop budget's paragraph, above). The budget and the record are the Program's, one of each, which
-        // every thread's calls share: a status is the call's own only when no other call of the Program overlaps it.
-        // With several threads calling at once, one call's failure is every overlapping call's status (and a call that
-        // returns after another's failed check returns early too, as the bounds checks' paragraph says), and one
-        // thread's setLoopBudget or clearBoundsViolation is the others' too. A host that calls a program compiled with
-        // either option from several threads serialises those calls, or reads the statuses as the program's.
+        // loopBudgetExceeded() set, or, when it was the stack that ran out, Status::OutOfStack, with stackExceeded()
+        // set too; with bounds checks, a check that fails stops the call, Status::OutOfBounds, with boundsViolation()
+        // set. Each status is the Program's state after the call, so set the budget (setLoopBudget) and clear the
+        // record (clearBoundsViolation) before each call, and re-initialise an instance a stopped call ran on (the loop
+        // budget's paragraph, above). The budget and the record are the Program's, one of each, which every thread's
+        // calls share: a status is the call's own only when no other call of the Program overlaps it. With several
+        // threads calling at once, one call's failure is every overlapping call's status (and a call that returns after
+        // another's failed check returns early too, as the bounds checks' paragraph says), and one thread's
+        // setLoopBudget or clearBoundsViolation is the others' too. A host that calls a program compiled with either
+        // option from several threads serialises those calls, or reads the statuses as the program's.
         //
         // A value call() passes to a function, or one it returns: a scalar, or a pointer to the host's memory.
         struct Value
@@ -1035,22 +1089,24 @@ namespace fminus
                 NoFunction,    // the program defines no function of the name (it may declare one: a prototype alone)
                 Unsupported,   // the function takes or returns a type call() does not pass (above)
                 LinkError,     // the function is the program's, but its code did not link (a function it calls is
-                               // declared and defined nowhere), or the code that calls it did not compile: LLVM's
-                               // words, "'g' cannot be called: Failed to materialize symbols: ..."
+                               // declared and defined nowhere) or takes too much stack (above), or the code that
+                               // calls it did not compile: LLVM's words mostly, "'g' cannot be called: Failed to
+                               // materialize symbols: ..."
                 Mismatch,      // the arguments are not the function's: their number, a type, a null instance, a pointer
                                // not aligned, an instance of another Program's module, a Callable of another Program's
                 OutOfBudget,   // it ran out of the loop budget and returned early (loopBudgetExceeded)
                 OutOfBounds,   // a bounds check failed, and it returned early (boundsViolation)
+                OutOfStack,    // it would have run out of its thread's stack, and returned early (stackExceeded)
             };
 
             // How the call went, which says what the fields below hold.
             Status status = Status::Ok;
-            // The function's result, of its result type (Void for a void function); after OutOfBudget or OutOfBounds,
-            // what it returned early, 0, false or nothing; Void when it did not run.
+            // The function's result, of its result type (Void for a void function); after OutOfBudget, OutOfStack or
+            // OutOfBounds, what it returned early, 0, false or nothing; Void when it did not run.
             Value value;
             // Why it did not run, one line, as FMinus words its errors: "'softclip' takes 2 arguments, not 3", "the
-            // program has no function 'softclp'". Empty when it is Ok, and after OutOfBudget or OutOfBounds, which a
-            // call on the audio thread meets, and so allocate nothing: message() words them.
+            // program has no function 'softclp'". Empty when it is Ok, and after OutOfBudget, OutOfStack or
+            // OutOfBounds, which a call on the audio thread meets, and so allocate nothing: message() words them.
             std::string error;
             // After OutOfBounds, the check that failed, as boundsViolation() had it when the call returned (its strings
             // are the Program's, valid while it lives); nothing otherwise.
@@ -1063,9 +1119,9 @@ namespace fminus
             }
 
             // What went wrong, one line: `error`, or what stopped the call, "'spin' ran past its loop budget and
-            // returned early", "'tap' stopped: taps.fm:3:16: index 20 out of bounds for 'taps' of type 'float[16]'";
-            // empty when it is Ok. It allocates, so a host on the audio thread keeps the CallResult and words it
-            // elsewhere, while the Program lives.
+            // returned early", "'tree' ran out of stack and returned early", "'tap' stopped: taps.fm:3:16: index 20 out
+            // of bounds for 'taps' of type 'float[16]'"; empty when it is Ok. It allocates, so a host on the audio
+            // thread keeps the CallResult and words it elsewhere, while the Program lives.
             std::string message() const;
 
         private:
@@ -1073,10 +1129,10 @@ namespace fminus
             const Callable* function_ = nullptr;   // the Callable that ran, for message()
         };
 
-        // The function `name` (a method as "Osc::tick") as call() calls it, its thunk compiled now, on this thread, if
-        // it has not been yet; nullptr, with `errors` set, when the program defines no such function, call() cannot
-        // pass one of its types, or its code does not link (CallResult::Status, above). A function the program only
-        // declares (`float atanf(float x);`, the C library's) is none of its own, and has no Callable.
+        // The function `name` (a method as "Osc::tick") as call() calls it, its thunk compiled now, if it has not been
+        // yet; nullptr, with `errors` set, when the program defines no such function, call() cannot pass one of its
+        // types, or its code does not link (CallResult::Status, above). A function the program only declares
+        // (`float atanf(float x);`, the C library's) is none of its own, and has no Callable.
         const Callable* callable(std::string_view name, std::string& errors);
 
         // Calls `function`, one of this Program's Callables, with `count` arguments, checked against its parameters.
@@ -1115,7 +1171,9 @@ namespace fminus
                 Function,     // a function's code, as the program defines it: "Osc::tick"; under Denormals::Flush, an
                               // entry point's body, "process.body"
                 EntryPoint,   // under Denormals::Flush, an entry point's few instructions that set the floating-point
-                              // mode around its body and hand the caller's back: "process"
+                              // mode around its body and hand the caller's back: "process"; with the loop budget, a
+                              // function's that check the stack ahead of its body, "render.stack", when its locals are
+                              // large (stackExceeded)
                 Parallel,     // a parallel for's or a parallel { }'s body: "run.parallel.1"
                 Thunk,        // the code call() calls the function through: "fminus.call.softclip"
                 Support,      // FMinus's own, no function's: a math kernel's large-argument path, "fminus.large.sin"
@@ -1139,12 +1197,11 @@ namespace fminus
 
         // Every range of the program's machine code, sorted by address, none overlapping another: each function the
         // program defines, each parallel region, FMinus's own, and the thunk of each Callable made so far. The
-        // program's code is linked now, on this thread, if no function has been looked up yet (as address() links
-        // it), so the list after compile() is the program's whole. Empty, with `errors` set, when its code does not
-        // link (CallResult's LinkError). The code stays where the list says while the Program lives (the JIT neither
-        // moves nor frees it), so a host takes the list once, after compile() and its callable()s, and a sampler reads
-        // it from any thread without a lock. It is the host's copy, made on each call: it allocates, off the audio
-        // thread.
+        // program's code is compiled and linked now, if no function has been looked up yet (as address() does), so the
+        // list after compile() is the program's whole. Empty, with `errors` set, when its code does not link
+        // (CallResult's LinkError). The code stays where the list says while the Program lives (the JIT neither moves
+        // nor frees it), so a host takes the list once, after compile() and its callable()s, and a sampler reads it
+        // from any thread without a lock. It is the host's copy, made on each call: it allocates, off the audio thread.
         std::vector<CodeRange> codeRanges(std::string& errors);
 
         // The range of `ranges` (codeRanges(), sorted by address) that holds `address`, a sampled program counter, or

@@ -584,6 +584,7 @@ namespace
         case Status::Mismatch:
             throw py::type_error(result.message());
         case Status::OutOfBudget:
+        case Status::OutOfStack:   // the budget's other half: the message says which
             raise(loopBudgetErrorType, result.message());
         case Status::OutOfBounds:
             raise(boundsErrorType, result.message());
@@ -636,7 +637,8 @@ PYBIND11_MODULE(_fminus, m)
                                 "The source does not compile. Its message is FMinus's errors, one a line, as clang "
                                 "words them.");
     loopBudgetErrorType =
-        newError(m, "LoopBudgetError", errorType, "A call ran past the program's loop budget and returned early.");
+        newError(m, "LoopBudgetError", errorType,
+                 "A call ran past the program's loop budget, or was about to run out of stack, and returned early.");
     boundsErrorType =
         newError(m, "BoundsError", errorType, "A bounds check failed, and the call returned early, before the access.");
 
@@ -725,7 +727,10 @@ PYBIND11_MODULE(_fminus, m)
         .def_property_readonly("loop_budget_left", &Program::loopBudgetLeft,
                                "What is left of the loop budget; -1 once a call has run out.")
         .def_property_readonly("loop_budget_exceeded", &Program::loopBudgetExceeded,
-                               "Whether a call since set_loop_budget() ran out of the budget.")
+                               "Whether a call since set_loop_budget() was stopped: it ran out of the budget, or of "
+                               "stack.")
+        .def_property_readonly("stack_exceeded", &Program::stackExceeded,
+                               "Whether what stopped it was the stack: a recursion too deep, or local arrays too large.")
         .def_property_readonly(
             "bounds_violation",
             [](const Program& self) -> py::object

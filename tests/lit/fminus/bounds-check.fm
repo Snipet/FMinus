@@ -106,7 +106,7 @@ float main(float x)
 // O0-DAG:   [[UNLIKELY]] = !{!"branch_weights", i32 1, i32 {{[0-9]+}}}
 
 // O2-LABEL: define float @pick(float %i)
-// O2:         %bounds.in = icmp ult i32 %conv, 4
+// O2:         %bounds.in = icmp ult {{i32 %conv|i64 %idxprom}}, 4
 // O2-LABEL: define noundef float @total()
 // O2-NEXT:  entry:
 // O2-NEXT:    ret float 1.000000e+01

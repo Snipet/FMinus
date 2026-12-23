@@ -16,8 +16,8 @@ repository.
 - **It is compiled where it runs.** LLVM optimises each program for the machine in front of it and ORC's JIT compiles
   it in memory. The same program builds into a native executable ahead of time too.
 - **It is safe on the audio thread.** A function marked `[[clang::nonblocking]]` is checked by the compiler: nothing it
-  calls may allocate or block. A host may also give a call a loop budget, which stops a loop that would run for
-  ever, and while you develop, bounds checks stop an index outside its array and say where.
+  calls may allocate or block. A host may also give a call a loop budget, which stops a loop or a recursion that
+  would never end, and while you develop, bounds checks stop an index outside its array and say where.
 - **DSP is built in.** `float2`, `float4` and `float8` vectors, `poly float` (as wide as the machine's vectors),
   parameters a host turns into knobs and streams, an FFT, and `parallel for`.
 - **It reaches beyond audio.** An HTTP client and server (`serve`, `route`, `reply`), a `string` type, JSON and XML,

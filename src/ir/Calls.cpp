@@ -674,10 +674,11 @@ namespace fminus::ir::detail
         // an attribute that is not is a miscompile. Every one of them is noexcept (nounwind), and all but
         // fminus_rt_parallel_for and the web library's that wait for another thread (http_wait, http_cancel,
         // http_close, http_accept and a within's end) come back (willreturn): it runs a region's body, which may
-        // loop for ever, as a
-        // loop with a constant condition may, and http_accept(server, -1) waits for a request that may never come. None takes nonnull: a null plan is a plan that does nothing, and the heap's
-        // results may be null. Nor does an FFT buffer take noalias, though `out` must not overlap `in`: a program that
-        // transforms in place gets what PFFFT gives it, as before.
+        // loop for ever, as a loop with a constant condition may, and http_accept(server, -1) waits for a request that
+        // may never come. One that reads or writes a file or the network, or asks what another thread has done, is not
+        // nosync, which Wraps.cpp reads too: a loop may wait by it (mayWait). None takes nonnull: a null plan is a plan
+        // that does nothing, and the heap's results may be null. Nor does an FFT buffer take noalias, though `out` must
+        // not overlap `in`: a program that transforms in place gets what PFFFT gives it, as before.
         void describeRuntime(llvm::Function& function)
         {
             const RuntimeFacts* facts = nullptr;

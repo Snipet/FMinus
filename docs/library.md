@@ -32,11 +32,19 @@ gain(in, out, n, 0.5f);                                       // one call a bloc
   program's LLVM IR to keep as text (below), `loopBudget` whether its loops count against a budget (`false`;
   below), `boundsCheck` whether its accesses are checked against their arrays (`false`; below), and `defines` the
   macros for its `#if`s (below). The header says what each costs.
-- **Threads.** `compile()` and the first look-up of each function run LLVM's optimiser and code generator on the
-  calling thread: they take milliseconds and allocate. Different programs may compile on different threads at once.
-  In a plugin, compile off the audio thread and hand the pointer over (below). A program's `parallel for` and
-  `parallel { }` run on FMinus's pool, shared by every `Program` in the process: the first with a region starts it
-  when it compiles (a thread for each core but one) and the last one's destructor stops it. The thread that calls the
+- **Threads.** `compile()` and the first look-up of each function run LLVM's optimiser and code generator while the
+  calling thread waits: they take milliseconds and allocate. What recurses with a program's nesting runs on threads of
+  FMinus's own with a stack of 256 MB (address space, not memory, in a process that has called `mlockall` too), made
+  for the call and gone when it returns, so a host may compile on a thread with a small stack (in a process whose
+  address space is limited, `ulimit -v`, FMinus's takes a quarter of what is left at most, and under 64 MB the compiler
+  makes do with the host's own); the include resolver is called on the thread that called `compile()`. The call waits
+  for those threads, and a new one may need the dynamic loader's lock, so never compile where the caller holds it (in
+  Windows' `DllMain`, or in the constructor of a library's static object, as the library loads): the two would wait for
+  ever. The program itself runs on the stack of the thread that calls it, an `init` right after `compile()` too, and
+  that thread should have more of it left (Loop budget, below). Different programs may compile on different threads at
+  once. In a plugin, compile off the audio thread and hand the pointer over (below). A program's `parallel for` and
+  `parallel { }` run on FMinus's pool, shared by every `Program` in the process: the first with a region starts it when
+  it compiles (a thread for each core but one) and the last one's destructor stops it. The thread that calls the
   program works on each region too.
 - **Warnings.** `warnings()` is a compiled program's warnings, as clang prints them, one a line with their notes
   (empty when it has none): clang's `-Wswitch`, a `switch` on a value of an enumerated type that misses some of its
@@ -85,10 +93,22 @@ gain(in, out, n, 0.5f);                                       // one call a bloc
   longer than it should, returns early, 0, with every function of the program that called it: `loopBudgetExceeded()`
   says so, and `loopBudgetLeft()` what is left (-1 after a call that ran out; a negative budget is -1). A loop whose
   count is known as it starts is charged it there, any other one an iteration. The checks go in after the optimiser, so
-  within its budget a call computes what it would without it, bit for bit, and at the same speed
-  ([extending.md](extending.md), recipe 29, has the measurements). A call that ran out leaves the instance
-  as its optimised code had it, which need not be any point of the source: re-initialise the instance (or discard it)
-  before running the program again. Off by default; unlimited until the host sets it.
+  within its budget a call computes what it would without it, bit for bit, and at the same speed in most programs
+  ([extending.md](extending.md), recipe 29, has the measurements). An `int` that overflows wraps in such a program, so
+  that the budget counts the loops the machine runs. That costs an instruction an iteration where an index is a sum an
+  `int` holds first (`const int at = i + j; ... in[at]`) or a function is handed, or where a loop steps by what is no
+  constant (`i += hop`), tens of percent in an inner loop as light as a FIR's; `in[i + j]` and `i += 2` cost what they
+  did. A call that ran out leaves the instance as its optimised code had it, which need not be any point of the source:
+  re-initialise the instance (or discard it) before running the program again. Off by default; unlimited until the host
+  sets it.
+
+  With the budget, a call that would run out of its thread's stack stops the same way, before it does: a recursion that
+  never ends, or a local array larger than the stack. `loopBudgetExceeded()` is true of it too, and `stackExceeded()`
+  says that it was the stack. Only a function that can call itself again, or whose locals and calls take more than
+  128 KB, has a check, and it costs a few instructions as the function starts. A thread that calls a program should have
+  192 KB of its stack left (256 KB on Windows). On Linux a call deeper than 128 KB asks the system, once a thread, where
+  its stack ends, which allocates, and so may a shallower one of a program that another of the host's threads runs at
+  the same time; on macOS and Windows the question is free.
 - **Bounds checks.** A program compiled with `Options::boundsCheck`, a development build, checks every access whose
   array the compiler sees against the array's extent (an element must be one of its own, a pointer formed from it may
   also point one past its end), and a call whose check fails returns early, 0, with every function of the program that
@@ -98,9 +118,10 @@ gain(in, out, n, 0.5f);                                       // one call a bloc
   program keeps (a variable's, a parameter's: a heap block, a host's buffer) is not checked, nor are an FFT's buffers
   against its plan's size. While the record holds a check, each call of the program returns early, so clear it before
   calling the program again, `init` included. Within its arrays a call computes what it would without the checks, bit
-  for bit; a check costs a compare and a branch where the optimiser cannot prove it, and a loop that updates a field
-  may then store it every iteration (the measured ones a third to two fifths slower: recipe 30). Off by default, and
-  without it the code is the same, byte for byte.
+  for bit; an `int` wraps, as with the loop budget and at the same cost, so that an index past the greatest `int` fails;
+  a check costs a compare and a branch where the optimiser cannot prove it, and a loop that updates a field may then
+  store it every iteration (the measured ones a third to two fifths slower: recipe 30). Off by default, and without it
+  the code is the same, byte for byte.
 - **Macros.** `Options::defines` defines macros before the program's first line, as C's `-D` does: each name's value,
   `"1"` for a flag as `-D DEBUG` gives it, `""` for none. A program reads them in `#if`, `#elif`, `#ifdef` and
   `#ifndef`, so a development build compiles in the instrumentation that sits in `#ifdef DEBUG` groups (a field, a
@@ -126,8 +147,8 @@ gain(in, out, n, 0.5f);                                       // one call a bloc
   a scalar or nothing. The first `callable()` of a function compiles a thunk, a few instructions that load each
   argument as its parameter's type and call the function as C does (about 2 ms; it allocates, so off the audio
   thread); a `call()` then adds about 15 ns to the function, and no lock. The loop budget and bounds checks stop a
-  call as any, and say so (`OutOfBudget`, `OutOfBounds`) without allocating, so on the audio thread too: set the
-  budget and clear the record before each call, and serialise calls from several threads, as the budget and the
+  call as any, and say so (`OutOfBudget`, `OutOfStack`, `OutOfBounds`) without allocating, so on the audio thread too:
+  set the budget and clear the record before each call, and serialise calls from several threads, as the budget and the
   record are the program's ([extending.md](extending.md), recipe 36).
 - **Profiling.** A host's sampling profiler, which interrupts the thread that runs the program now and then and reads
   its program counter, maps each sample to a function with `codeRanges(errors)`: every range of the program's machine
@@ -197,7 +218,7 @@ These are constraints a plugin runs into. `examples/plugin/`, a JUCE plugin, mee
   then executed: `com.apple.security.cs.allow-jit` (for `MAP_JIT`) or `allow-unsigned-executable-memory`. A plugin
   runs in its host's process and has only the host's entitlements, so check each target DAW early. Unsigned test
   executables (this repository's) are unaffected.
-- **Real time.** LLJIT compiles lazily, on the thread that looks a symbol up. Compile and look up on a background
+- **Real time.** LLJIT compiles lazily, when a symbol is looked up. Compile and look up on a background
   thread (the plugin does both in `prepareToPlay`), hand the function pointer to the audio thread atomically, and keep
   JIT'd code free of allocation and locks: mark the functions the audio thread calls `[[clang::nonblocking]]`, and
   FMinus refuses any that could reach `malloc` or `free` ([extending.md](extending.md), recipe 11). A host
@@ -215,11 +236,13 @@ These are constraints a plugin runs into. `examples/plugin/`, a JUCE plugin, mee
   with every core (under 2 µs on two) against a plain call: worth it when its iterations take tens of microseconds
   together, a synth's voices, not a block's samples. A host whose other audio threads run regions too gets one region
   on the pool at a time; the others run on their own threads. `Program::Options::threads` limits or turns them off.
-- **Loops that never end.** A program stuck in a loop holds the audio thread, and the host with it. Compile with
-  `Program::Options::loopBudget`, set the budget before each call (a generous one: many times what a block takes), and
-  after it check `loopBudgetExceeded()`: the call returned early, and the plugin can silence the program, report it,
-  and re-initialise the instance (or discard it) before the next call. The budget is a count of iterations, not a clock
-  ([extending.md](extending.md), recipe 29).
+- **Loops and recursions that never end.** A program stuck in a loop holds the audio thread, and the host with it; one
+  that calls itself for ever, or keeps more in its local arrays than the audio thread's stack holds, ends the host.
+  Compile with `Program::Options::loopBudget`, set the budget before each call, on the thread that makes it (a generous
+  one: many times what a block takes), and after it check `loopBudgetExceeded()`: the call returned early, and the
+  plugin can silence the program, report it (`stackExceeded()` says which it was), and re-initialise the instance (or
+  discard it) before the next call. The budget is a count of iterations, not a clock ([extending.md](extending.md),
+  recipe 29).
 - **An index outside its array.** While a program is written, compile it with `Program::Options::boundsCheck`, and
   after each call check `boundsViolation()`: the call returned early, before the access, and the plugin can silence
   the program, show `message()` (off the audio thread: it allocates), then `clearBoundsViolation()`, and only then

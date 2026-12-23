@@ -77,8 +77,16 @@ namespace fminus::frontend
         }
         ScannerHandle scanner(source, state);
         Parser parser(scanner.get(), context);
-        if (parser.parse() != 0 || diagnostics.hasErrors())
+        try
+        {
+            if (parser.parse() != 0 || diagnostics.hasErrors())
+                return std::nullopt;
+        }
+        catch (const ast::TooDeep& deep)   // from a rule's node: the parser has let go of what it held
+        {
+            diagnostics.error(deep.location, deep.message);
             return std::nullopt;
+        }
         return std::move(context.program);
     }
 } // namespace fminus::frontend
