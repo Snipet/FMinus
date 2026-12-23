@@ -6,6 +6,7 @@
 #include "ir/Lowering.h"
 #include "opt/LoopBudget.h"
 
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/LLVMContext.h>
@@ -488,7 +489,8 @@ namespace fminus::ir::detail
     // while.cond tests and branches to while.body or while.end; the body goes back to while.cond. break goes
     // to while.end, continue to while.cond. The branches back carry llvm.loop.mustprogress unless the condition is a
     // constant expression (mustProgress). A constant condition branches to one of the two (branchOn()): `while (1)`
-    // reaches while.end only by a break.
+    // reaches while.end only by a break, and may run for ever: endlessLoops_ keeps it, for Wraps.cpp (not `while (0)`,
+    // which reaches no body).
     void Lowering::lowerWhile(const ast::WhileStmt& loop)
     {
         llvm::BasicBlock* condBlock = newBlock("while.cond");
@@ -500,6 +502,8 @@ namespace fminus::ir::detail
         branchOn(*loop.condition,
                  convert(lower(*loop.condition), ast::Type::Bool, loop.condition->location, Use::Condition), bodyBlock,
                  endBlock);
+        if (folds(*loop.condition) && !llvm::pred_empty(bodyBlock))
+            endlessLoops_.insert(condBlock);
 
         builder_.SetInsertPoint(bodyBlock);
         breakables_.push_back({Breakable::Kind::Loop, endBlock, condBlock, deferScopes_.size()});
@@ -515,7 +519,8 @@ namespace fminus::ir::detail
     // for (init; cond; step) body: init, then for.cond -> for.body -> for.inc (the step) -> for.cond, until
     // for.end. continue goes to for.inc, so the step still runs. The init's declarations are the loop's. for.inc's
     // branch back carries llvm.loop.mustprogress when there is a condition and it is not a constant expression. With
-    // no condition, or a constant one (branchOn()), only a break reaches for.end.
+    // no condition, or a constant one (branchOn()), only a break reaches for.end, and endlessLoops_ keeps the loop, as
+    // it does a while.
     void Lowering::lowerFor(const ast::ForStmt& loop)
     {
         scopes_.emplace_back();
@@ -533,6 +538,8 @@ namespace fminus::ir::detail
                      bodyBlock, endBlock);
         else
             builder_.CreateBr(bodyBlock);   // no condition: until a break or a return
+        if ((!loop.condition || folds(*loop.condition)) && !llvm::pred_empty(bodyBlock))
+            endlessLoops_.insert(condBlock);
 
         builder_.SetInsertPoint(bodyBlock);
         breakables_.push_back({Breakable::Kind::Loop, endBlock, incBlock, deferScopes_.size()});

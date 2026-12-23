@@ -8,10 +8,12 @@
 #include "runtime/Runtime.h"
 
 #include <llvm/AsmParser/Parser.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/Support/SourceMgr.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -305,27 +307,77 @@ TEST_CASE("a loop whose iteration may not come to its step keeps it, near the gr
                              "float waits(float x) { return wait(x) + 1; }\n"
                              "float again(float x) { return x > 0 ? again(x * 1.0f) + 1 : x; }\n"
                              "float half(float x) { return x * 0.5f; }\n"
+                             // Duff's: case 7 enters the loop too, which has no header then, in LLVM's terms
+                             "float duff(int k, float x)\n"
+                             "{\n"
+                             "    switch (k)\n"
+                             "    {\n"
+                             "    case 1:\n"
+                             "        while (1)\n"
+                             "        {\n"
+                             "            x = x + 1;\n"
+                             "    case 7:\n"
+                             "            x = x * 1.0f;\n"
+                             "            if (x < 0) break;\n"
+                             "        }\n"
+                             "    }\n"
+                             "    return x;\n"
+                             "}\n"
                                  + looping("inner", "while (1) { x = x * 1.0f; if (x < 0) break; }")
                                  + looping("folded", "while (1 && 1) { x = x * 1.0f; if (x < 0) break; }")
                                  + looping("never", "for (;;) x = x + 1;") + looping("called", "x = waits(x);")
                                  + looping("recursive", "x = again(x);")
+                                 + looping("labelled", "switch ((int)x) { while (1) { case 1: x = x * 1.0f; "
+                                                       "if (x < 0) break; } }")   // the label's block is the header
+                                 + looping("entered", "switch ((int)x) { case 1: for (;;) { x = x + 1; case 7: "
+                                                      "x = x * 1.0f; if (x < 0) break; } }")
+                                 + looping("duffs", "x = duff((int)x, x);")
                                  + looping("declared", "x = (float)abs((int)x);")   // for all it knows, C's exit
-                                 + looping("defined", "x = half(x);"),
+                                 + looping("defined", "x = half(x);")
+                                 + looping("skipped", "while (0) x = x + 1;"),
                              level, true, &errors);
         INFO(errors);
         REQUIRE(jit);
         fminus_rt_loop_budget_state& budget = budgetOf(*jit);
-        for (const char* name : {"inner", "folded", "never", "called", "recursive", "declared"})
+        for (const char* name : {"inner", "folded", "never", "called", "recursive", "labelled", "entered", "duffs",
+                                 "declared"})
         {
             INFO(name);
             arm(budget, 1000);
             CHECK(lookup<float(float, int)>(*jit, name)(1.0f, std::numeric_limits<int>::max()) == 0.0f);
             CHECK(budget.stopped == 1);
         }
-        arm(budget, 1000);
-        CHECK(lookup<float(float, int)>(*jit, "defined")(1.0f, std::numeric_limits<int>::max()) == 1.0f);
-        CHECK(budget.stopped == 0);
+        for (const char* name : {"defined", "skipped"})
+        {
+            INFO(name);
+            arm(budget, 1000);
+            CHECK(lookup<float(float, int)>(*jit, name)(1.0f, std::numeric_limits<int>::max()) == 1.0f);
+            CHECK(budget.stopped == 0);
+        }
     }
+}
+
+TEST_CASE("many loops that share an int and a step are looked at once each", "[budget]")
+{
+    // Each counts with i, by hop. To look through all that sets i for each loop's step took over a minute.
+    constexpr int kLoops = 16000;
+    std::string source = "int f(int n)\n{\n    int i;\n    const int hop = 2;\n    int c = 0;\n";
+    for (int i = 0; i < kLoops; ++i)
+        source += "    for (i = 0; i < n; i += hop) c = c ^ i;\n";
+    fminus::Diagnostics diagnostics("test.fm");
+    const auto program = fminus::frontend::parse(source + "    return c;\n}\n", diagnostics);
+    REQUIRE(program);
+    llvm::LLVMContext context;
+    fminus::ir::Options options;
+    options.loopBudget = true;
+    const auto start = std::chrono::steady_clock::now();
+    const std::unique_ptr<llvm::Module> module = fminus::ir::lower(*program, context, diagnostics, options);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(20));
+    REQUIRE(module);
+    int ends = 0;
+    for (const llvm::User* use : module->getFunction("llvm.smin.i32")->users())
+        ends += llvm::isa<llvm::CallInst>(use) ? 1 : 0;
+    CHECK(ends == kLoops);
 }
 
 TEST_CASE("an index is worked out in 64 bits where it is written with + - and *, and wraps where an int holds it",

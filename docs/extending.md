@@ -5296,15 +5296,32 @@ the `i + 1` of the next test does. So every iteration that begins has to take th
   iteration, at an index within a step of the greatest `int`, is not reported.)
 - the step is the one place in the loop that sets the `int`, every iteration passes it (a `continue` before a `while`'s
   step does not), and nothing has its address;
-- nothing in the loop may stay there for ever, as C allows a loop whose condition is a constant to (`while (1)`; any
-  other, C11 6.8.5p6 lets the compiler take to end, and this rule does): no such loop inside it, and no call that might
-  not come back (`staying`), of a function the program only declares (`exit`), of one with such a loop or that can call
-  itself again, or of one that calls one of these.
+- nothing in the loop may stay there for ever where C lets it. C11 6.8.5p6 lets a compiler take a loop to end when its
+  condition is no constant and it neither does input or output nor speaks to another thread, and this rule does so; any
+  other may be the last thing the program does. So:
+  - no loop inside it whose condition is a constant (`while (1)`, `for (;;)`). `lowerWhile` and `lowerFor` keep each
+    one's condition block (`endlessLoops_`), because the IR does not always show it: a `case` label in the body of a
+    `while (1)`, which a `switch` around it jumps to, makes the label's block the loop's header, or, with a way in at
+    the top too (Duff's device), leaves LLVM no loop there at all;
+  - no call that might not come back (`staying`): of a function the program only declares (`exit`), of one with such a
+    loop or that can call itself again, or of one that calls one of these;
+  - no call of the runtime's that may wait, or that an inner loop might wait by, here or in a function it calls: what
+    reads or writes a file, the network's (`http_accept(server, -1)`, or `http_status` in a loop until it is not
+    `HTTP_PENDING`), a parallel region. Their attributes say which (`mayWait`): `describeRuntime` (`Calls.cpp`) gives
+    `willreturn` and `nosync` to those that do neither, `file_size` and `json_float` among them. The heap's calls, and
+    those that make or free an FFT plan or a document, may take a lock, so they are not `nosync` and count as well. That
+    costs nothing: a loop that makes such calls spends its time in them, not in its step. (A knob's read is no wait,
+    though the host's thread may write the knob: its load is unordered, which LLVM may make once for the whole loop.)
 
-It is worked out on the IR, once every body is lowered (`endBeforeWraps`): there a loop's ways out are the edges out of
-it, whatever statement made them, an `int`'s uses are all known, also those after the loop, and so are the calls. The
-first version decided in `lowerFor`, as each loop was lowered. It saw only a `for` that declared its `int`, and only the
-ways out it was told of: not a `reply`, nor a call of `exit`.
+A loop inside it that never ends, though its condition is no constant and it does nothing of the kind (`while (k < 8) s
++= x;`), is taken to end: with the outer `int` within a step of the greatest one, the outer loop ends before it, where
+the budget would have stopped the call.
+
+The rest is worked out on the IR, once every body is lowered (`endBeforeWraps`): there a loop's ways out are the edges
+out of it, whatever statement made them, an `int`'s uses are all known, also those after the loop, and so are the calls.
+(An `int`'s uses are looked through once, not for each loop that counts with it: a long generated function may have
+thousands.) The first version decided in `lowerFor`, as each loop was lowered. It saw only a `for` that declared its
+`int`, and only the ways out it was told of: not a `reply`, nor a call of `exit`.
 
 What still pays keeps a `sext` in every iteration, or has no count: an index that is a sum an `int` holds first (`const
 int at = i + j; ... in[at]`) or that a function is handed (`at(in, i + j)`), and a loop that steps by what is no
@@ -5476,8 +5493,9 @@ compare-and-swap loop on x86-64).
   (1)` main built at `-O2` that exits with 3, the reserved name; and `Inputs/loop-budget/region.fm`, a region's body
   and what it calls writing back with `atomicrmw min`, a function only the caller runs with a store.
 - `tests/lit/fminus/wraps.fm`: each form of a loop that ends before its step wraps, with its `llvm.smin`, and each that
-  may not, without; and `tests/lit/fminus/serve-wraps.fm` (the web library's server), a loop that a `reply` leaves,
-  which answers a request for the greatest `int`.
+  may not, without; `tests/lit/fminus/files-wraps.fm`, loops that wait for a file, which the budget stops; and
+  `tests/lit/fminus/serve-wraps.fm` (the web library's server), a loop that a `reply` leaves, which answers a request
+  for the greatest `int`, and two that wait for a request and for a response.
 
 ### Measurements
 

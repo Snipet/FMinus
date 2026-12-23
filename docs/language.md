@@ -390,8 +390,8 @@ Where FMinus differs from C, it is on purpose:
   at = i + k; a[at]`, is what the `int` wrapped to, so a test of `at` holds for its element). And a loop that counts an
   `int` up by a constant, `for (int i = 0; i < n; i += 2)`, ends before its step would pass the greatest `int`, unless
   an iteration may end without the step, or never: a `break`, a `return` or a `reply` in the loop, a `while (1)` inside
-  it, or a call that may not come back (recipe 29 has the rule). Then, or where the loop's body sets its `int` too, the
-  `int` wraps and the loop goes on.
+  it, a call that may not come back, or one that reads a file or the network, by which a loop may wait (recipe 29 has
+  the rule). Then, or where the loop's body sets its `int` too, the `int` wraps and the loop goes on.
 - **A function may be called before its definition** without a prototype, because the compiler declares every
   function first. A prototype with no definition declares an external C function, as in C: the JIT resolves it in
   the process (`float atanf(float x);` calls libm's), and the linker resolves it in an executable. On Apple systems,

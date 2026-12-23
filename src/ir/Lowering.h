@@ -1111,6 +1111,9 @@ namespace fminus::ir::detail
         const ast::Function topLevel_{};   // what function_ is while a top-level constant's initialiser is lowered
         std::vector<Breakable> breakables_;                                // the loops and switches around
         std::vector<Switch> switches_;                                     // the switches around, inner last
+        // The condition's block of every loop that C lets run for ever, one with a constant condition, or none
+        // (lowerWhile, lowerFor): no loop around one ends before its int wraps (Wraps.cpp).
+        std::unordered_set<const llvm::BasicBlock*> endlessLoops_;
         std::vector<DeferScope> deferScopes_;   // the function's blocks being lowered, inner last (Statements.cpp)
         // The defer statements whose deferred statement was lowered once: it reported its errors then, and each later
         // lowering of it, at another exit of its block, reports none.

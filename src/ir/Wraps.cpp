@@ -11,8 +11,10 @@
 //     past its array is as undefined);
 //   - the step is the one place in the loop that sets the int, every iteration passes it, and nothing has the int's
 //     address;
-//   - nothing in the loop may stay for ever, as C allows it to: no loop inside it whose condition is a constant (C lets
-//     any other be taken to end), and no call that might not come back (staying(), below).
+//   - nothing in the loop may stay for ever where C lets it (C11 6.8.5p6): no loop inside it whose condition is a
+//     constant (Statements.cpp notes them as it lowers them), and no call that might not come back, or that a loop
+//     might wait by, as one that reads a file until it is there does (staying() and mayWait(), below). C lets any
+//     other loop be taken to end.
 //
 // It runs once every body is lowered (CodeGen.cpp), on the IR: where the loop's ways out are the edges out of it,
 // whatever statement made them, and every use of the int is known, also one after the loop. The IR is as the code
@@ -31,6 +33,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 namespace fminus::ir::detail
@@ -47,31 +50,49 @@ namespace fminus::ir::detail
             return slot != nullptr && slot->getAllocatedType()->isIntegerTy(32) ? slot : nullptr;
         }
 
-        // Where a variable is set; nothing when something has its address, and may set it anywhere.
-        std::optional<std::vector<const llvm::StoreInst*>> storesOf(const llvm::AllocaInst& slot)
+        // Where a variable is set: in how many places, one of them, and whether something has its address, and may set
+        // it anywhere.
+        struct Sets
         {
-            std::vector<const llvm::StoreInst*> stores;
+            unsigned places = 0;
+            const llvm::StoreInst* place = nullptr;
+            bool anywhere = false;
+        };
+
+        // Each variable's, found once: a function's loops may all count with one int, or step by one (`const int hop =
+        // 2;`), and each asks.
+        using Variables = llvm::DenseMap<const llvm::AllocaInst*, Sets>;
+
+        Sets setsOf(const llvm::AllocaInst& slot, Variables& variables)
+        {
+            const auto [found, added] = variables.try_emplace(&slot);
+            Sets& sets = found->second;
+            if (!added)
+                return sets;
             for (const llvm::User* user : slot.users())
             {
                 if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
                     store != nullptr && store->getPointerOperand() == &slot)
-                    stores.push_back(store);
+                {
+                    ++sets.places;
+                    sets.place = store;
+                }
                 else if (!llvm::isa<llvm::LoadInst>(user))
-                    return std::nullopt;
+                    sets.anywhere = true;
             }
-            return stores;
+            return sets;
         }
 
         // An int that is one constant wherever it is read: a constant, or a variable set in one place, to a constant
         // (`const int step = 2;`, `const int lanes = poly_lanes();`).
-        std::optional<std::int64_t> constantOf(const llvm::Value* value)
+        std::optional<std::int64_t> constantOf(const llvm::Value* value, Variables& variables)
         {
             if (const llvm::AllocaInst* slot = variableOf(value))
             {
-                const auto stores = storesOf(*slot);
-                if (!stores || stores->size() != 1)
+                const Sets sets = setsOf(*slot, variables);
+                if (sets.anywhere || sets.places != 1)
                     return std::nullopt;
-                value = stores->front()->getValueOperand();
+                value = sets.place->getValueOperand();
             }
             const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value);
             return constant != nullptr ? std::optional(constant->getSExtValue()) : std::nullopt;
@@ -84,14 +105,14 @@ namespace fminus::ir::detail
             std::int64_t by = 0;
         };
 
-        Sum sumOf(const llvm::Value* value)
+        Sum sumOf(const llvm::Value* value, Variables& variables)
         {
             const auto* add = llvm::dyn_cast<llvm::BinaryOperator>(value);
             if (add == nullptr || add->getOpcode() != llvm::Instruction::Add)
                 return {};
             for (const unsigned constant : {1U, 0U})
             {
-                const std::optional<std::int64_t> by = constantOf(add->getOperand(constant));
+                const std::optional<std::int64_t> by = constantOf(add->getOperand(constant), variables);
                 const llvm::AllocaInst* variable = variableOf(add->getOperand(1 - constant));
                 if (by && *by > 0 && variable != nullptr)
                     return {variable, *by};
@@ -99,25 +120,29 @@ namespace fminus::ir::detail
             return {};
         }
 
-        // What each iteration of `loop` adds to `counter`, a constant above 0; or 0, when that is not so.
+        // What each iteration of `loop` adds to `counter`, a constant above 0; or 0, when that is not so. Its step is
+        // looked for in the loop's own blocks, not among the places that set the counter, which other loops may share.
         std::int64_t stepOf(const llvm::AllocaInst& counter, const llvm::Loop& loop,
-                            const llvm::DominatorTree& dominators)
+                            const llvm::DominatorTree& dominators, Variables& variables)
         {
-            const auto stores = storesOf(counter);
-            if (!stores)
+            if (setsOf(counter, variables).anywhere)
                 return 0;
             const llvm::StoreInst* step = nullptr;
-            for (const llvm::StoreInst* store : *stores)
+            for (const llvm::BasicBlock* block : loop.blocks())
             {
-                if (!loop.contains(store))
-                    continue;
-                if (step != nullptr)
-                    return 0;
-                step = store;
+                for (const llvm::Instruction& instruction : *block)
+                {
+                    const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
+                    if (store == nullptr || store->getPointerOperand() != &counter)
+                        continue;
+                    if (step != nullptr)
+                        return 0;
+                    step = store;
+                }
             }
             if (step == nullptr || !dominators.dominates(step->getParent(), loop.getLoopLatch()))
                 return 0;
-            const Sum sum = sumOf(step->getValueOperand());
+            const Sum sum = sumOf(step->getValueOperand(), variables);
             return sum.variable == &counter ? sum.by : 0;
         }
 
@@ -140,15 +165,6 @@ namespace fminus::ir::detail
             return out;
         }
 
-        // Whether C lets the loop of this header run for ever, as it does one whose condition is a constant:
-        // `while (1)` and `for (;;)`, which branch one way (Statements.cpp, branchOn), and `while (1 && 1)`, which
-        // branches on a constant.
-        bool mayBeEndless(const llvm::BasicBlock& header)
-        {
-            const auto* branch = llvm::dyn_cast<llvm::CondBrInst>(header.getTerminator());
-            return branch == nullptr || llvm::isa<llvm::Constant>(branch->getCondition());
-        }
-
         // A loop that is to end before its int wraps.
         struct Counted
         {
@@ -159,9 +175,12 @@ namespace fminus::ir::detail
         };
 
         // `loop`, by the rules above but for its calls; or nothing. The test is `i < n`, `i <= n`, either with i + a
-        // constant for i (`i + poly_lanes() <= n`), or the same turned round (`n > i`).
-        std::optional<Counted> countedLoop(const llvm::Loop& loop, const llvm::LoopInfo& loops,
-                                           const llvm::DominatorTree& dominators)
+        // constant for i (`i + poly_lanes() <= n`), or the same turned round (`n > i`). `endless` has the condition's
+        // block of every loop that C lets run for ever: the loop's own is its header, if it is one. (Not found in the
+        // IR: a case label inside such a loop may give the loop another header, or two ways in and none.)
+        std::optional<Counted> countedLoop(const llvm::Loop& loop, const llvm::DominatorTree& dominators,
+                                           const std::unordered_set<const llvm::BasicBlock*>& endless,
+                                           Variables& variables)
         {
             const llvm::BasicBlock* out = endOf(loop);
             if (out == nullptr || loop.getLoopLatch() == nullptr || !dominators.dominates(out, loop.getLoopLatch()))
@@ -182,8 +201,8 @@ namespace fminus::ir::detail
                 const llvm::Value* tested = counted.test->getOperand(side);
                 const llvm::AllocaInst* counter = variableOf(tested);
                 if (counter == nullptr)
-                    counter = sumOf(tested).variable;
-                const std::int64_t by = counter != nullptr ? stepOf(*counter, loop, dominators) : 0;
+                    counter = sumOf(tested, variables).variable;
+                const std::int64_t by = counter != nullptr ? stepOf(*counter, loop, dominators, variables) : 0;
                 if (by == 0)
                     continue;
                 counted.end = 1 - side;
@@ -192,11 +211,12 @@ namespace fminus::ir::detail
             }
             if (counted.most == kGreatest)   // no such test, or one no int fails too late: `i < n; ++i`
                 return std::nullopt;
-            if (const auto end = constantOf(counted.test->getOperand(counted.end)); end && *end <= counted.most)
+            if (const auto end = constantOf(counted.test->getOperand(counted.end), variables);
+                end && *end <= counted.most)
                 return std::nullopt;
             for (const llvm::BasicBlock* block : loop.blocks())
             {
-                if (block != loop.getHeader() && loops.isLoopHeader(block) && mayBeEndless(*block))
+                if (block != loop.getHeader() && endless.contains(block))
                     return std::nullopt;
                 for (const llvm::Instruction& instruction : *block)
                 {
@@ -210,10 +230,22 @@ namespace fminus::ir::detail
             return counted;
         }
 
-        // The functions of `candidates` a call of which might not come back: one the program only declares (exit), one
-        // with an `endless` loop (mayBeEndless), one that can call itself again, and any that calls one of these, or
-        // hands one to the runtime (a parallel region's body). Found the other way round: a function comes back once
-        // every one it uses does, so each waits for its uses, and those in a circle for ever.
+        // Whether a loop may wait by calling `declared`, of the runtime's, as C lets a loop do that reads or writes a
+        // file or speaks to another thread, whatever its condition: `while (!there) { ... file_read(...) ... }`, or one
+        // that asks after a request until it is answered. Or whether the call itself may wait for ever: http_accept,
+        // or a parallel region, whose body may. Its attributes say so (Calls.cpp, describeRuntime): a call that does
+        // neither, as file_size and json_float do, is both willreturn and nosync. A loop that makes any other call
+        // spends its time there, and loses nothing by keeping its step. The compiler's own declarations, whose names
+        // have a dot, are none: llvm.fabs.f32, fminus.sin.f32, and the call that ends a failed bounds check.
+        bool mayWait(const llvm::Function& declared)
+        {
+            return !declared.getName().contains('.') && !(declared.willReturn() && declared.hasNoSync());
+        }
+
+        // The functions of `candidates` a call of which might not come back, or be what a loop waits by: one with no
+        // body here (the program's exit, or the runtime's, mayWait), one with an `endless` loop, one that can call
+        // itself again, and any that calls one of these. Found the other way round: a function comes back once every
+        // one it uses does, so each waits for its uses, and those in a circle for ever.
         llvm::DenseSet<const llvm::Function*> staying(const std::vector<llvm::Function*>& candidates,
                                                       const llvm::DenseSet<const llvm::Function*>& endless)
         {
@@ -253,27 +285,30 @@ namespace fminus::ir::detail
     void Lowering::endBeforeWraps()
     {
         std::vector<Counted> found;
-        std::vector<llvm::Function*> functions;   // the program's: every definition, and what it only declares
-        llvm::DenseSet<const llvm::Function*> endless;
+        std::vector<llvm::Function*> functions;   // every definition, and the declarations a call of which may stay
+        Variables variables;
         for (llvm::Function& function : module_)
         {
-            const auto declared = functions_.find(function.getName().str());
-            if (!function.isDeclaration() || (declared != functions_.end() && !declared->second->isDefinition))
-                functions.push_back(&function);
             if (function.isDeclaration())
+            {
+                if (functions_.contains(function.getName().str()) || mayWait(function))
+                    functions.push_back(&function);
                 continue;
+            }
+            functions.push_back(&function);
             const llvm::DominatorTree dominators(function);
             const llvm::LoopInfo loops(dominators);
             for (const llvm::Loop* loop : loops.getLoopsInPreorder())
             {
-                if (mayBeEndless(*loop->getHeader()))
-                    endless.insert(&function);
-                if (std::optional<Counted> counted = countedLoop(*loop, loops, dominators))
+                if (std::optional<Counted> counted = countedLoop(*loop, dominators, endlessLoops_, variables))
                     found.push_back(std::move(*counted));
             }
         }
         if (found.empty())
             return;
+        llvm::DenseSet<const llvm::Function*> endless;
+        for (const llvm::BasicBlock* block : endlessLoops_)
+            endless.insert(block->getParent());
         const llvm::DenseSet<const llvm::Function*> stay = staying(functions, endless);
         for (const Counted& loop : found)
         {

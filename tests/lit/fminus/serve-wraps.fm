@@ -1,7 +1,8 @@
 // A reply leaves a loop in a route, as a return leaves a function: where an int wraps, such a loop does not end before
 // its step would pass the greatest int (src/ir/Wraps.cpp), or a request could lose an iteration that replies. The number
 // comes from the request. Through the driver, a program asks its own server for /next/2147483647, whose first iteration
-// replies 200 and never steps: nothing binds anything but 127.0.0.1, or connects anywhere else.
+// replies 200 and never steps: nothing binds anything but 127.0.0.1, or connects anywhere else. Nor does a loop that
+// waits by the network, http_accept(server, -1) for ever: the iteration it would lose is one in which C waits.
 // REQUIRES: web-server
 // RUN: fminus %s -O0 --loop-budget 0 | FileCheck %s
 // RUN: fminus %s -O0 --bounds-check | FileCheck %s
@@ -9,6 +10,33 @@
 // RUN:   --web-allow 'http://127.0.0.1:*/next/*' 2>&1 | FileCheck %s --check-prefix=SERVED
 // RUN: fminus %s --loop-budget 1000 --run main 2147483647 --web-listen 127.0.0.1:0 \
 // RUN:   --web-allow 'http://127.0.0.1:*/next/*' 2>&1 | FileCheck %s --check-prefix=SERVED
+
+// CHECK-LABEL: define i32 @accepts(ptr %server, i32 %n)
+// CHECK-NOT:     smin
+int accepts(http_server server, int n)
+{
+    int c = 0;
+    for (int i = 0; i < n; i += 2)
+    {
+        http_request request = http_accept(server, -1);
+        c += http_reply(request, 200);
+    }
+    return c;
+}
+
+// CHECK-LABEL: define i32 @polls(ptr %asked, i32 %n)
+// CHECK-NOT:     smin
+int polls(http_response asked, int n)
+{
+    int c = 0;
+    for (int i = 0; i < n; i += 2)
+    {
+        while (http_status(asked) == HTTP_PENDING)
+            ;
+        ++c;
+    }
+    return c;
+}
 
 // CHECK-LABEL: define i32 @main(i32 %first)
 // CHECK:       for.cond:

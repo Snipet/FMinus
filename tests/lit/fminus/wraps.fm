@@ -1,7 +1,8 @@
 // A loop that counts an int up by a constant ends before its step would pass the greatest int, where an int wraps: with
 // the loop budget and with bounds checks (src/ir/Wraps.cpp). Its end becomes the lesser of n and the last from which
 // the step is still an int. Only where every iteration that begins takes the step and comes to the test again: not one
-// that a break or a return may leave, nor one that calls what may not come back.
+// that a break or a return may leave, nor one that holds or calls what may not come back. (Files: files-wraps.fm. The
+// network: serve-wraps.fm.)
 // RUN: fminus %s -O0 --loop-budget 0 | FileCheck %s
 // RUN: fminus %s -O0 --bounds-check | FileCheck %s
 // RUN: fminus %s -O0 | FileCheck %s --check-prefix=NEITHER
@@ -9,6 +10,9 @@
 // RUN: not fminus %s -O2 --loop-budget 1000 --run leaves 2147483647 | count 0
 // RUN: not fminus %s -O0 --loop-budget 1000 --run spins 1 2>&1 | FileCheck %s --check-prefix=SPINS
 // RUN: not fminus %s -O2 --loop-budget 1000 --run spins 1 2>&1 | FileCheck %s --check-prefix=SPINS
+// RUN: not fminus %s -O0 --loop-budget 1000 --run labels 1 0 2147483647 2>&1 | FileCheck %s --check-prefix=LABELS
+// RUN: not fminus %s -O2 --loop-budget 1000 --run labels 1 0 2147483647 2>&1 | FileCheck %s --check-prefix=LABELS
+// RUN: not fminus %s -O2 --loop-budget 1000 --run labels 1 2 2147483647 2>&1 | FileCheck %s --check-prefix=LABELS
 // NEITHER-NOT: smin
 
 void exit(int code);
@@ -155,6 +159,36 @@ float turns(float x, int n)
     return x;
 }
 
+// A while (1) that a switch enters at a label inside it: at that alone (case 0), so that the label's block is the
+// loop's header, not the condition's; or there and at its top (case 2 and 3, Duff's), so that it has none.
+// CHECK-LABEL: define float @labels(float %x, i32 %k, i32 %n)
+// CHECK-NOT:     smin
+float labels(float x, int k, int n)
+{
+    for (int i = 2147483646; i < n; i += 2)
+        switch (k)
+        {
+            while (1)
+            {
+        case 0:
+                x = x * 1.0f;
+                if (x < 0)
+                    break;
+            }
+            break;
+        case 2:
+            for (;;)
+            {
+                x = x + 1;
+        case 3:
+                x = x * 1.0f;
+                if (x < 0)
+                    break;
+            }
+        }
+    return x;
+}
+
 // CHECK-LABEL: define float @recurs(float %x, i32 %n)
 // CHECK-NOT:     smin
 float recurs(float x, int n)
@@ -171,6 +205,16 @@ void regions(float* x, int n)
     for (int i = 0; i < n; i += 2)
         parallel for (int j = 0; j < 8; ++j)
             x[j] = waits(x[j]);
+}
+
+// A region's work is worth more than the loop's step, whatever the region does.
+// CHECK-LABEL: define void @blocks(
+// CHECK-NOT:     smin
+void blocks(float* x, int n)
+{
+    for (int i = 0; i + 8 <= n; i += 8)
+        parallel for (int j = 0; j < 8; ++j)
+            x[i + j] = half(x[i + j]);
 }
 
 // CHECK-LABEL: define i32 @stops(i32 %n, i32 %what)
@@ -210,3 +254,4 @@ int sets(int n)   // an int something else may set: here p, once it has its addr
 
 // CHECK-LABEL: define internal void @regions.parallel.1(
 // SPINS: fminus: --run: 'spins' ran past its loop budget of 1000 and returned early
+// LABELS: fminus: --run: 'labels' ran past its loop budget of 1000 and returned early
