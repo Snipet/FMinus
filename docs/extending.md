@@ -1263,16 +1263,36 @@ instructions:
             case ast::BinaryOp::Multiply:
                 return builder_.CreateMul(lhs, rhs, "", false, !wraps_);
             case ast::BinaryOp::Divide:
-                return builder_.CreateSDiv(lhs, rhs);
+                return atTopLevel() ? builder_.CreateSDiv(lhs, rhs) : divided(builder_, lhs, rhs, false);
             case ast::BinaryOp::Remainder:
-                return builder_.CreateSRem(lhs, rhs);
+                return atTopLevel() ? builder_.CreateSRem(lhs, rhs) : divided(builder_, lhs, rhs, true);
             case ast::BinaryOp::Less:
                 return builder_.CreateICmpSLT(lhs, rhs, "cmp");
 ```
 
-These are clang's. `sdiv` and `srem` truncate toward zero, as C's `/` and `%` do, and dividing by zero is undefined
-(AArch64's `sdiv` gives 0; x86's `idiv` traps). The `nsw` ("no signed wrap") flags say what C says, that signed
-overflow is undefined, and they matter to the optimiser.
+These are clang's, but for the two divisions. `sdiv` and `srem` truncate toward zero, as C's `/` and `%` do, and are
+undefined for a divisor of 0 and for the least `int` by -1, where AArch64's `sdiv` gives 0 and the least `int` and x86's
+`idiv` traps, which ends the host: `step % steps` with a knob at 0 is enough. So `divided` (`Expressions.cpp`) gives
+what AArch64 gives, on every machine: `x / 0` is 0, `x % 0` is `x`, the least `int` / -1 is itself and % -1 is 0. For a
+divisor of 0 or -1 the instruction divides by 1, and leaves 0; the quotient is then `x * b`, 0 or `-x` wrapped:
+
+```llvm
+  %div.zero = icmp eq i32 %b, 0
+  %div.minus = icmp eq i32 %b, -1
+  %div.either = or i1 %div.zero, %div.minus
+  %div.by = select i1 %div.either, i32 1, i32 %b
+  %div.product = mul i32 %a, %b
+  %0 = sdiv i32 %a, %div.by
+  %div = select i1 %div.either, i32 %div.product, i32 %0     ; a / b
+  %1 = srem i32 %a, %div.by
+  %rem = select i1 %div.zero, i32 %a, i32 %1                 ; a % b
+```
+
+The tests are of the divisor alone, so a loop that does not change it makes them once, and the optimiser drops them
+where it knows the divisor is positive. A constant divisor but 0 and -1, the usual one, is the plain instruction. In a
+constant expression and a constant of the top level a division by 0 stays clang's error.
+
+The `nsw` ("no signed wrap") flags say what C says, that signed overflow is undefined, and they matter to the optimiser.
 In `s += p[i + k]`, the address needs `i + k` as 64 bits. With `nsw`, `sext(i + k)` is `sext(i) + sext(k)`: LLVM
 sign-extends `k` once, before the loop, and counts `i` in 64 bits. Without it, `i + k` might wrap, so a `sext` stays in
 every iteration of the vectorised loop. To see it, put that loop in a file and compare `fminus sum.fm -O0 | opt
@@ -1281,10 +1301,35 @@ language that wants wrapping, as `-fwrapv` gives C, drops the flags and pays tha
 with the loop budget (recipe 29) or bounds checks (recipe 30), which must hold for what the machine computes.
 
 Conversions between scalars are C's, in `convert`: `sitofp` from `int` to `float` (exact up to 2^24, rounded beyond),
-`fptosi` back (toward zero; out of range, undefined), `zext` from `bool`, and `icmp ne 0` to `bool`. `i *= 1.5f`
-computes a float and truncates it into `i`, as C does. Casts are the same conversions, written out: a rule
+`truncated` back (below), `zext` from `bool`, and `icmp ne 0` to `bool`. `i *= 1.5f` computes a float and truncates it
+into `i`, as C does. Casts are the same conversions, written out: a rule
 `"(" cast_type ")" expr %prec UNARY`, for `float`, `int` and `bool`, a `CastExpr`, and `lowerCast`, which is
 `convert` with `Use::Casting` for its error ("cannot cast from 'float4' to 'int'").
+
+A `float` becomes an `int` toward zero, and C leaves one out of an `int`'s range, and a NaN, undefined. LLVM's `fptosi`
+is poison there, which is no matter while the program runs, when it is the machine's answer (x86-64's least `int`,
+arm64's nearest), but where it folds a branch on it is undefined, and the optimiser deletes the branch and all that
+follows. A parameter frozen at 0 does that to `(int)(1000.0f / hz[0])`: the function was left without its return, and a
+call ran on into the code after it. So `truncated` (`Types.cpp`) defines the rest as arm64's `fcvtzs` does, the nearest
+`int` and 0 for a NaN. On arm64 it is `llvm.fptosi.sat`, which is that instruction, scalar or vector. x86-64 has none:
+LLVM gives the scalar a few instructions, but takes a vector apart, a lane at a time (a vectorised table lookup took 2.7
+times as long, a loop of nothing but conversions 15 times), so elsewhere it is `fptosi` with three selects, which
+vectorise as it does:
+
+```llvm
+  %conv.whole = fptosi float %x to i32
+  %conv.least = fcmp uge float %x, f0xCF000000             ; -2^31
+  %0 = select i1 %conv.least, i32 %conv.whole, i32 -2147483648
+  %conv.most = fcmp ult float %x, f0x4F000000              ; 2^31
+  %1 = select i1 %conv.most, i32 %0, i32 2147483647
+  %conv.number = fcmp ord float %x, %x
+  %conv = select i1 %conv.number, i32 %1, i32 0
+```
+
+A select's result is poison only when the arm it takes is, so none of it is, whatever `x`. On x86-64 (AVX-512's masks,
+256-bit vectors) the selects cost a wavetable oscillator 6 to 10%, a vectorised table lookup 14% and a loop of nothing
+but conversions 60 to 70% (0.05 ns a conversion); on arm64 they are not there. A constant of the top level keeps
+`fptosi`, whose poison is clang's error there (recipe 28).
 
 **`++` and `--`** are C's, before or after their operand. The prefix rules take `%prec UNARY`. The postfix ones sit
 with the swizzle's `.` at the tightest level, `%precedence "." "++" "--" "["`, so `-i++` is `-(i++)` and `*p++` is
@@ -4505,8 +4550,8 @@ clang does not give. An operand that reported an error of its own, the undeclare
 `float`, which would draw the message too, about a float the program does not have; so the binary case of `lower`,
 `~`'s and `lowerAssign` note the error count before they lower their operands, and when it has grown they give a
 poison `int` and say nothing more. (Recipe 32 gives every expression that count, `Value::failed`, and every operator
-the rule.) A poison value is no test for this: `(int)3e10f` folds to one with no error, and
-`(float)((int)3e10f) | 1` is still refused (bitwise-errors.fm).
+the rule.) A poison value is no test for this: `(int)3e10f` folded to one with no error (and does in a constant of the
+top level: recipe 28), and `(float)((int)3e10f) | 1` is still refused (bitwise-errors.fm).
 
 ### Shifts defined for every count
 
@@ -6055,8 +6100,8 @@ about it:
 - **`?:`, a member, a method, a builtin's argument**: the same.
 
 An operator whose operands are fine but which is in error itself, `p + q` of two pointers, reports its error, and its
-result is failed in turn: `*(p + q)` is one error. The rule needs the count, not the IR: `(int)3e10f` folds to a poison
-with no error, and `(float)((int)3e10f) | 1` is still refused (recipe 25).
+result is failed in turn: `*(p + q)` is one error. The rule needs the count, not the IR: at the top level `(int)3e10f`
+folds to a poison with no error, and `(float)((int)3e10f) | 1` is still refused (recipe 25).
 
 ### A constant condition takes one branch
 
@@ -6252,14 +6297,14 @@ loop over a `double` array: two lanes in a NEON register, four in an AVX one.
 ### C's conversions
 
 `convert` gains four instructions: `fpext` from a float (exact), `fptrunc` to a float (rounded to nearest, to infinity
-past the greatest float), `sitofp` and `uitofp` from an int and a bool, and `fptosi` to an int, truncating, as from a
-float. A double is `x != 0` as a bool, `fcmp une` as a float's is. `commonType` is C's usual arithmetic conversions: two
-ints are an int, a double anywhere is a double, a float anywhere else a float, so `f + i + d` adds `f + i` in float,
-then widens it, as C does. What C refuses of a double, FMinus refuses in clang's words: a bitwise operator
+past the greatest float), `sitofp` and `uitofp` from an int and a bool, and `truncated` to an int, as from a float
+(recipe 10). A double is `x != 0` as a bool, `fcmp une` as a float's is. `commonType` is C's usual arithmetic
+conversions: two ints are an int, a double anywhere is a double, a float anywhere else a float, so `f + i + d` adds
+`f + i` in float, then widens it, as C does. What C refuses of a double, FMinus refuses in clang's words: a bitwise operator
 (`invalid operands to binary expression ('double' and 'int')`), `~`, a switch's value, a subscript (`array subscript is
-not an integer`) and an integer constant expression (`size of array has non-integer type 'double'`). `%` is `fmod`'s,
-as it is `fmodf`'s on floats. A module's parameter stays a float, an int or a bool: its slot is what a host's
-`setValue` writes and a stream's buffer is floats.
+not an integer`) and an integer constant expression (`size of array has non-integer type 'double'`). `%` is `fmod`'s, as
+it is `fmodf`'s on floats. A module's parameter stays a float, an int or a bool: its slot is what a host's `setValue`
+writes and a stream's buffer is floats.
 
 ### Floating constants: floats first
 

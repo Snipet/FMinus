@@ -52,8 +52,8 @@ float sized()
 // CHECK:         %arraydecay = getelementptr inbounds [2 x [3 x float]], ptr %g, i64 0, i64 0
 // CHECK:         %arrayidx = getelementptr inbounds [3 x float], ptr %arraydecay, i64 %idxprom
 // CHECK:         %arraydecay4 = getelementptr inbounds [3 x float], ptr %arrayidx, i64 0, i64 0
-// CHECK:         %arrayidx8 = getelementptr inbounds float, ptr %arraydecay4, i64 %idxprom7
-// CHECK:         %arrayidx12 = getelementptr inbounds [3 x float], ptr @kGrid, i64 %idxprom11
+// CHECK:         %arrayidx{{[0-9]+}} = getelementptr inbounds float, ptr %arraydecay4, i64 %idxprom{{[0-9]+}}
+// CHECK:         %arrayidx{{[0-9]+}} = getelementptr inbounds [3 x float], ptr @kGrid, i64 %idxprom{{[0-9]+}}
 
 // OPT-LABEL: define void @"Bank::scale"
 // OPT-NOT:     %bounds.

@@ -26,6 +26,8 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
+#include <llvm/TargetParser/Host.h>
+#include <llvm/TargetParser/Triple.h>
 
 #include <algorithm>
 #include <memory>
@@ -45,6 +47,7 @@ namespace fminus::ir
             , strictAliasing_(options.strictAliasing)
             , denormals_(options.denormals)
             , targetTriple_(options.targetTriple)
+            , arm64_(llvm::Triple(targetTriple_.empty() ? llvm::sys::getProcessTriple() : targetTriple_).isAArch64())
             , threads_(options.threads)
             , boundsCheck_(options.boundsCheck)
             , wraps_(options.loopBudget || options.boundsCheck)

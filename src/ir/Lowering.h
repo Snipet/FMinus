@@ -1127,6 +1127,7 @@ namespace fminus::ir::detail
         std::map<unsigned, StreamRead> flatStreams_;                       // what its streams' reads use
         Denormals denormals_;                                              // subnormals preserved or flushed
         std::string targetTriple_;                                         // the mode register, whether libm sets errno
+        bool arm64_;                                                       // its architecture: a float made an int
         unsigned threads_;                                                 // the most threads a parallel region uses
         std::vector<Region> regions_;                                      // the parallel regions being lowered
         std::vector<llvm::Function*> outlined_;                            // every region's function

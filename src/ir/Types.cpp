@@ -2,7 +2,10 @@
 // OpenCL C's for vectors. Also the errors' helpers (clang's wording) and poison values, which every other part uses.
 #include "ir/Lowering.h"
 
+#include <llvm/ADT/APFloat.h>
+#include <llvm/ADT/APSInt.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/Intrinsics.h>
 
 #include <cstdint>
 
@@ -60,11 +63,47 @@ namespace fminus::ir::detail
         return ast::isModule(type) || ast::isArray(type) ? builder_.getPtrTy() : typeOf(type);
     }
 
+    namespace
+    {
+        // `value`, a float or a double, as an int: truncated toward zero, and the nearest int when that is out of an
+        // int's range, 0 for a NaN, which is what arm64's fcvtzs gives. C leaves those undefined, and LLVM's fptosi is
+        // poison there: where one folds (a frozen parameter at 0 in `(int)(1000.0f / hz[0])`), a branch on it is
+        // undefined too, and the optimiser deletes it with all that follows, so a call would run on past the
+        // function's end. On arm64 it is llvm.fptosi.sat, its one instruction, scalar or vector (`native`). x86-64 has
+        // none, and LLVM would take a vector of them apart, a lane at a time (a vectorised table lookup took 2.7 times
+        // as long), so elsewhere it is fptosi with a select for each of the three, which vectorise as it does.
+        llvm::Value* truncated(llvm::IRBuilderBase& builder, llvm::Value* value, bool native)
+        {
+            if (const auto* constant = llvm::dyn_cast<llvm::ConstantFP>(value))
+            {
+                llvm::APSInt integer(32, false);   // convertToInteger's saturates too
+                bool exact = false;
+                constant->getValueAPF().convertToInteger(integer, llvm::APFloat::rmTowardZero, &exact);
+                return builder.getInt(integer);
+            }
+            llvm::Type* i32 = builder.getInt32Ty();
+            if (native)
+                return builder.CreateIntrinsic(llvm::Intrinsic::fptosi_sat, {i32, value->getType()}, {value}, {},
+                                               "conv");
+            // Each select keeps the value where its test holds, which AVX-512 makes one masked instruction with it.
+            constexpr double kPast = 2147483648.0;   // 2^31, the least number above an int's range
+            llvm::Value* whole = builder.CreateFPToSI(value, i32, "conv.whole");
+            llvm::Value* test =
+                builder.CreateFCmpUGE(value, llvm::ConstantFP::get(value->getType(), -kPast), "conv.least");
+            whole = builder.CreateSelect(test, whole, builder.getInt(llvm::APInt::getSignedMinValue(32)));
+            test = builder.CreateFCmpULT(value, llvm::ConstantFP::get(value->getType(), kPast), "conv.most");
+            whole = builder.CreateSelect(test, whole, builder.getInt(llvm::APInt::getSignedMaxValue(32)));
+            test = builder.CreateFCmpORD(value, value, "conv.number");
+            return builder.CreateSelect(test, whole, builder.getInt32(0), "conv");
+        }
+    } // namespace
+
     // C's implicit conversions, and OpenCL C's for vectors. Between scalars: a bool is 0 or 1 as an int, a float or a
     // double; an int is exact as a float up to 2^24 and rounded beyond, and exact as a double; a float is exact as a
     // double, and a double rounds to the nearest float (to infinity past the greatest); a float or a double becomes an
-    // int truncated toward zero (out of int's range the result is undefined, as in C); and a number is `x != 0` as a
-    // bool (so a NaN is true). A scalar becomes a vector by being broadcast to every lane (a poly bool takes a bool),
+    // int truncated toward zero, the nearest int when it is out of int's range and 0 for a NaN (truncated(), above; in
+    // a constant of the top level that is no constant, as in C); and a number is `x != 0` as a bool (so a NaN is true).
+    // A scalar becomes a vector by being broadcast to every lane (a poly bool takes a bool),
     // and a lane mask is 0 or 1 per lane as the float vector of its size. A double does not: a vector's lanes are
     // floats, and it would be rounded to one silently (clang's error; a vector literal's element converts, as a cast
     // does: Vectors.cpp). Nothing else converts from a vector, and nothing at all from void (a call of a void function
@@ -122,9 +161,11 @@ namespace fminus::ir::detail
                 return fromFloating ? builder_.CreateFCmpUNE(value.ir, zero, "tobool")
                                     : builder_.CreateICmpNE(value.ir, zero, "tobool");
             }
+            if (type == ast::Type::Int && fromFloating)
+                return atTopLevel() ? builder_.CreateFPToSI(value.ir, typeOf(type), "conv")
+                                    : truncated(builder_, value.ir, arm64_);
             if (type == ast::Type::Int)
-                return fromFloating ? builder_.CreateFPToSI(value.ir, typeOf(type), "conv")
-                                    : builder_.CreateZExt(value.ir, typeOf(type), "conv");
+                return builder_.CreateZExt(value.ir, typeOf(type), "conv");
             if (ast::isFloating(type) && fromFloating)   // float to double, exact, or double to float, rounded
                 return type == ast::Type::Double ? builder_.CreateFPExt(value.ir, typeOf(type), "conv")
                                                  : builder_.CreateFPTrunc(value.ir, typeOf(type), "conv");

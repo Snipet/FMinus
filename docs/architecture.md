@@ -536,8 +536,9 @@ The rules read the FMinus type, never the IR's, because two FMinus types can sha
 `<4 x float>` on NEON, as a `float4` is). `convert(value, type, location, use)` applies C's implicit conversions and
 OpenCL C's (a scalar broadcasts to a vector), and reports clang's message for the place a value meets its type
 (`Use`: initialising, assigning, returning, passing, a condition, a logical operand, a cast). Between scalars they are
-C's: `sitofp` and `fptosi` between `int` and `float`, `zext` from `bool`, `!= 0` to `bool`. A pointer converts only
-to `bool` and to the same pointer with `const` added (`convertPointer`).
+C's: `sitofp` from `int` to `float`, `truncated` back (toward zero, and defined out of an `int`'s range and for a NaN
+too: extending.md, recipe 10), `zext` from `bool`, `!= 0` to `bool`. A pointer converts only to `bool` and to the same
+pointer with `const` added (`convertPointer`).
 
 A `Value` also says whether its expression reported an error (`failed`, which `lower` sets by counting the errors, as
 clang's "contains errors"): an operator, a subscript, `*`, `&`, `->` and a conversion given a failed value say nothing
@@ -557,10 +558,11 @@ C keeps the enumerated type, and `lowerSwitch` reads it for clang's `-Wswitch`, 
   flags, so it is IEEE exact, as clang does with `-ffp-contract=off`. `frem` is `%`, with `fmodf`'s semantics; AArch64
   has no instruction for it, so it becomes a call to `fmodf`. On `int`s it is clang's: `add nsw`, `sub nsw`, `mul
   nsw` (signed overflow is undefined, which lets LLVM widen a loop counter; with the loop budget or bounds checks an
-  `int` wraps, and they carry no flag: `wraps_`), `sdiv` and `srem`, and signed `icmp`s; `&`, `|`, `^` and `~` are
-  `and`, `or`, `xor` and an `xor` with -1, and the shifts a `shl` (no `nsw`) or an `ashr` of the count's low five bits
-  (`and 31`, OpenCL C's definition), so that no shift is poison. The bitwise operators take ints only: a float, a
-  vector or a pointer is clang's "invalid operands to binary expression".
+  `int` wraps, and they carry no flag: `wraps_`), `sdiv` and `srem` (with selects around them for a divisor of 0 or -1,
+  so that they are defined for every operand: `divided`), and signed `icmp`s; `&`, `|`, `^` and `~` are `and`, `or`,
+  `xor` and an `xor` with -1, and the shifts a `shl` (no `nsw`) or an `ashr` of the count's low five bits (`and 31`,
+  OpenCL C's definition), so that no shift is poison. The bitwise operators take ints only: a float, a vector or a
+  pointer is clang's "invalid operands to binary expression".
   With a pointer, it is pointer arithmetic (`pointerArithmetic`): `p + i` is a `getelementptr` (its `i`, like an
   index, an `i64`: `widened`, which works out the `+`, `-` and `*` it is written with in 64 bits where an `int` wraps),
   `p - q` LLVM's `CreatePtrDiff` (the addresses' difference divided by the element's size), and comparisons are unsigned
