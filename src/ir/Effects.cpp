@@ -71,10 +71,12 @@ namespace fminus::ir::detail
     }
 
     // Why a call of `callee` breaks `required`: the notes that explain it (none for an allocation builtin, which needs
-    // no explaining), or nothing when the call is fine. A function already being looked into (recursion) adds nothing
-    // the first look will not find.
+    // no explaining), or nothing when the call is fine. `looked` holds the functions looked into so far for the effect,
+    // and one of them adds nothing: it is being looked into (recursion), or it was, and nothing was wrong with it,
+    // since a look ends at the first call that is not fine. So each function is looked into once, however many calls
+    // reach it.
     std::optional<std::vector<Diagnostic>> Lowering::unsafe(const std::string& callee, Effect required,
-                                                             std::vector<std::string>& looking)
+                                                             std::unordered_set<std::string>& looked)
     {
         if (allocates(callee) || callee == kWithinCall)   // a within allocates where it begins
             return std::vector<Diagnostic>{};
@@ -90,13 +92,12 @@ namespace fminus::ir::detail
                                             "declaration cannot be inferred '" + effect
                                                 + "' because it has no definition in this program",
                                             {}}};
-        if (std::ranges::find(looking, callee) != looking.end())
+        if (!looked.insert(callee).second)
             return std::nullopt;
-        looking.push_back(callee);
         std::optional<std::vector<Diagnostic>> notes;
         for (const CallSite& call : calls_[callee])
         {
-            if (auto inner = unsafe(call.callee, required, looking))
+            if (auto inner = unsafe(call.callee, required, looked))
             {
                 notes = std::vector<Diagnostic>{{call.location,
                                                  "function cannot be inferred '" + effect + "' because it "
@@ -106,13 +107,13 @@ namespace fminus::ir::detail
                 break;
             }
         }
-        looking.pop_back();
         return notes;
     }
 
     // Every call of every function marked with an effect, checked against it: an error at each call that breaks it.
     void Lowering::checkEffects(const ast::Program& program)
     {
+        std::map<Effect, std::unordered_set<std::string>> looked;
         for (const ast::Function& function : program.functions)
         {
             const auto found = functions_.find(function.name);
@@ -123,9 +124,9 @@ namespace fminus::ir::detail
                 continue;
             for (const CallSite& call : calls_[function.name])
             {
-                std::vector<std::string> looking{function.name};
-                if (std::optional<std::vector<Diagnostic>> notes = unsafe(call.callee, effect, looking))
+                if (std::optional<std::vector<Diagnostic>> notes = unsafe(call.callee, effect, looked[effect]))
                 {
+                    looked[effect].clear();   // it holds what led to the error, which another call may reach
                     const std::string name = effectName(effect);
                     diagnostics_.error(call.location,
                                        "function with '" + name + "' attribute must not "

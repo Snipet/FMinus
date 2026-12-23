@@ -1,14 +1,17 @@
 // src/ir/Statements.cpp: statements. Blocks, declarations and return, and C's control flow: if, while, for, switch and
 // its labels, break and continue, in blocks named as clang names them (if.then, while.cond, for.inc, sw.bb, ...). A
-// loop whose condition is not a constant expression must make progress, as in C11 (llvm.loop.mustprogress). And
-// TS 25755's defer, a rewrite as the program is compiled: each exit of a block lowers the deferred statements of the
-// blocks it leaves, where it leaves them.
+// loop whose condition is not a constant expression must make progress, as in C11 (llvm.loop.mustprogress), but in a
+// program compiled with the loop budget, where any may run for ever. And TS 25755's defer, a rewrite as the program is
+// compiled: each exit of a block lowers the deferred statements of the blocks it leaves, where it leaves them.
 #include "ir/Lowering.h"
+#include "opt/LoopBudget.h"
 
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
+#include <llvm/IR/Module.h>
 
 #include <algorithm>
 #include <tuple>
@@ -104,8 +107,15 @@ namespace fminus::ir::detail
     // ends. (FMinus has no volatile objects; its atomics are knob reads, once a call, and I/O is in external
     // functions, which LLVM assumes may make progress.) A loop with a constant condition, `for (;;)` or
     // `while (1)`, may run for ever, as in C; and no function is marked mustprogress, which C does not imply.
+    //
+    // Compiled with the loop budget (opt/LoopBudget.h), no loop says so. A loop that never ends is what the budget is
+    // there to stop, and the pass that counts runs once the optimiser is done: by then a loop it had proved endless,
+    // `while (k < 8) sum += x;` with its ++k forgotten, would be gone, an `unreachable` in its place, and a call would
+    // run on into whatever code follows the function.
     void mustProgress(llvm::BasicBlock* header, const llvm::Instruction* entry)
     {
+        if (header->getModule()->getModuleFlag(opt::kLoopBudgetFlag) != nullptr)
+            return;
         llvm::LLVMContext& context = header->getContext();
         llvm::Metadata* operands[] = {
             nullptr, llvm::MDNode::get(context, llvm::MDString::get(context, "llvm.loop.mustprogress"))};
@@ -140,6 +150,14 @@ namespace fminus::ir::detail
         {
             llvm::Function* function = builder_.GetInsertBlock()->getParent();
             builder_.SetInsertPoint(llvm::BasicBlock::Create(module_.getContext(), "unreachable", function));
+        }
+        if (relowering_ > 0)
+        {
+            ++deferCopies_.nodes;
+            if (std::holds_alternative<ast::WhileStmt>(stmt.node) || std::holds_alternative<ast::ForStmt>(stmt.node)
+                || std::holds_alternative<ast::ParallelForStmt>(stmt.node)
+                || std::holds_alternative<ast::ServeStmt>(stmt.node))
+                deferCopies_.loops += relowering_;
         }
         std::visit(Overloaded{
                        [&](const ast::DeclStmt& decl) { declareVariable(stmt.location, decl); },
@@ -298,6 +316,12 @@ namespace fminus::ir::detail
         if (deferred.within != nullptr)
         {
             lowerWithinEnd(deferred);
+            return;
+        }
+        if (deferCopies_.nodes > kMaxDeferNodes || deferCopies_.loops > kMaxDeferLoops)
+        {
+            if (!deferCopies_.tooMany)   // define() reports it: an error here is one of a copy's, dropped below
+                deferCopies_.tooMany = deferred.location;
             return;
         }
         const bool again = !deferLowered_.insert(deferred.statement).second;
@@ -479,7 +503,8 @@ namespace fminus::ir::detail
     // while.cond tests and branches to while.body or while.end; the body goes back to while.cond. break goes
     // to while.end, continue to while.cond. The branches back carry llvm.loop.mustprogress unless the condition is a
     // constant expression (mustProgress). A constant condition branches to one of the two (branchOn()): `while (1)`
-    // reaches while.end only by a break.
+    // reaches while.end only by a break, and may run for ever: endlessLoops_ keeps it, for Wraps.cpp (not `while (0)`,
+    // which reaches no body).
     void Lowering::lowerWhile(const ast::WhileStmt& loop)
     {
         llvm::BasicBlock* condBlock = newBlock("while.cond");
@@ -491,6 +516,8 @@ namespace fminus::ir::detail
         branchOn(*loop.condition,
                  convert(lower(*loop.condition), ast::Type::Bool, loop.condition->location, Use::Condition), bodyBlock,
                  endBlock);
+        if (folds(*loop.condition) && !llvm::pred_empty(bodyBlock))
+            endlessLoops_.insert(condBlock);
 
         builder_.SetInsertPoint(bodyBlock);
         breakables_.push_back({Breakable::Kind::Loop, endBlock, condBlock, deferScopes_.size()});
@@ -506,7 +533,8 @@ namespace fminus::ir::detail
     // for (init; cond; step) body: init, then for.cond -> for.body -> for.inc (the step) -> for.cond, until
     // for.end. continue goes to for.inc, so the step still runs. The init's declarations are the loop's. for.inc's
     // branch back carries llvm.loop.mustprogress when there is a condition and it is not a constant expression. With
-    // no condition, or a constant one (branchOn()), only a break reaches for.end.
+    // no condition, or a constant one (branchOn()), only a break reaches for.end, and endlessLoops_ keeps the loop, as
+    // it does a while.
     void Lowering::lowerFor(const ast::ForStmt& loop)
     {
         scopes_.emplace_back();
@@ -524,6 +552,8 @@ namespace fminus::ir::detail
                      bodyBlock, endBlock);
         else
             builder_.CreateBr(bodyBlock);   // no condition: until a break or a return
+        if ((!loop.condition || folds(*loop.condition)) && !llvm::pred_empty(bodyBlock))
+            endlessLoops_.insert(condBlock);
 
         builder_.SetInsertPoint(bodyBlock);
         breakables_.push_back({Breakable::Kind::Loop, endBlock, incBlock, deferScopes_.size()});

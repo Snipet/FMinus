@@ -73,6 +73,9 @@ Each file states what it tests in its first line, then has a few helpers and the
   the math builtins (extending.md, recipe 15) through `ir::lower` alone too, as `fminus --emit obj` meets a program: the
   JIT would refuse a program's definition of a runtime symbol's name anyway.
 - `errorsOf(source)` returns the errors of a program that must fail.
+- A test of a deep program (`NestingTest.cpp`) runs what a host's thread runs on a small stack: `onSmallStack(work)`
+  (`tests/library/DeepProgramTest.cpp`) calls it on a thread with 512 KB. A stack overrun ends the test executable, so
+  try a new kind of nesting by hand first, with `bin/fminus` under `ulimit -s 512`.
 
 ```cpp
 TEST_CASE("operators have C's precedence and associativity", "[frontend]")

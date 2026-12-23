@@ -42,6 +42,14 @@ add_executable(fminus-library-tests ${_fminus_library_tests})
 fminus_target_defaults(fminus-library-tests CXX_STANDARD 17)
 target_link_libraries(fminus-library-tests PRIVATE FMinus::FMinus Catch2::Catch2WithMain)
 catch_discover_tests(fminus-library-tests DISCOVERY_MODE PRE_TEST)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # loader/OnLoad.cpp, a library that a test loads, to be called while dlopen holds the loader's lock.
+  add_library(fminus-test-on-load MODULE loader/OnLoad.cpp)
+  fminus_target_defaults(fminus-test-on-load)
+  add_dependencies(fminus-library-tests fminus-test-on-load)
+  target_compile_definitions(fminus-library-tests PRIVATE
+    "FMINUS_TEST_ON_LOAD_LIBRARY=\"$<TARGET_FILE:fminus-test-on-load>\"")
+endif()
 
 if(WIN32)
   # Merged into each executable's manifest by the link step (CMake's MSVC rules, which clang-cl takes too).

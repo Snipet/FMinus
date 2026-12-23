@@ -78,6 +78,9 @@ namespace fminus::ir::detail
         constexpr int kMostShapeDepth = 16;
         constexpr std::int32_t kMostFields = 1024;
         constexpr std::uint64_t kMostWord = std::numeric_limits<std::int32_t>::max();
+        // A table's words, 4 MB of them: a module's fields are in it once for each place the module is, so a few lines
+        // of modules of modules can ask for gigabytes.
+        constexpr std::size_t kMostShapeWords = std::size_t{1} << 20;
 
         // A double as two words, its IEEE bits' low 32 first.
         void addDouble(std::vector<std::int32_t>& code, double value)
@@ -363,6 +366,8 @@ namespace fminus::ir::detail
         if (leftOut(field))
             return ShapeProblem::NoShape;
         std::vector<std::int32_t>& code = table.code;
+        if (code.size() > kMostShapeWords)
+            return ShapeProblem::TooLong;
         const std::size_t codeAt = code.size();
         const std::size_t bytesAt = table.bytes.size();
         const auto undo = [&](ShapeProblem problem) {
@@ -466,6 +471,10 @@ namespace fminus::ir::detail
             return nullptr;
         case ShapeProblem::TooLarge:
             error(location, cannot + ": it is larger than its table can describe, 2 GB");
+            return nullptr;
+        case ShapeProblem::TooLong:
+            error(location, cannot + ": the fields of its modules, each module's again wherever one is, make a table "
+                                     "of more than 2^20 words, the most it may have");
             return nullptr;
         case ShapeProblem::NoShape:   // a module always has one
         case ShapeProblem::None:
@@ -825,6 +834,10 @@ namespace fminus::ir::detail
             break;
         case ShapeProblem::TooLarge:
             error(location, cannot + ": it is larger than its description can say, 2 GB");
+            break;
+        case ShapeProblem::TooLong:
+            error(location, cannot + ": the fields of its modules, each module's again wherever one is, make a "
+                                     "description of more than 2^20 words, the most it may have");
             break;
         case ShapeProblem::None:
             break;
