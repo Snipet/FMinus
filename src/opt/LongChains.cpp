@@ -75,7 +75,13 @@ namespace fminus::opt
             if ((pass != "InstCombinePass" && pass != "JumpThreadingPass") || !isTooDeep(*function))
                 return true;
             function->addFnAttr(kLeft);
-            function->addFnAttr(llvm::Attribute::NoInline);   // which optnone needs
+            // optnone needs noinline, and LLVM's verifier takes one or the other beside none of these, which IR written
+            // by hand may have.
+            for (const llvm::Attribute::AttrKind other :
+                 {llvm::Attribute::AlwaysInline, llvm::Attribute::OptimizeForSize, llvm::Attribute::MinSize,
+                  llvm::Attribute::OptimizeForDebugging})
+                function->removeFnAttr(other);
+            function->addFnAttr(llvm::Attribute::NoInline);
             function->addFnAttr(llvm::Attribute::OptimizeNone);
             return false;
         });

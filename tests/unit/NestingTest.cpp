@@ -18,6 +18,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <llvm/IR/Function.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 
 #include <algorithm>
@@ -327,6 +329,11 @@ TEST_CASE("a function with a chain longer than LLVM's passes have stack for is l
     INFO(diagnostics.format());
     REQUIRE(module);
     REQUIRE(module->getFunction("wide")->getInstructionCount() > fminus::opt::kMostSteps);
+    // IR written by hand may say how to compile a function in words that LLVM's verifier refuses beside optnone's.
+    module->getFunction("chain")->addFnAttr(llvm::Attribute::AlwaysInline);
+    module->getFunction("loop")->addFnAttr(llvm::Attribute::OptimizeForSize);
+    module->getFunction("loop")->addFnAttr(llvm::Attribute::MinSize);
+    module->getFunction("blocks")->addFnAttr(llvm::Attribute::OptimizeForDebugging);
     const auto machine = llvm::cantFail(fminus::hostTargetMachine());
     fminus::prepareModule(*module, *machine);
     fminus::optimiseModule(*module, *machine, llvm::OptimizationLevel::O2);
@@ -340,6 +347,10 @@ TEST_CASE("a function with a chain longer than LLVM's passes have stack for is l
         CAPTURE(name);
         CHECK_FALSE(module->getFunction(name)->hasOptNone());
     }
+    std::string broken;
+    llvm::raw_string_ostream why(broken);
+    CHECK_FALSE(llvm::verifyModule(*module, &why));
+    CHECK(broken.empty());
 
     // And its module's code is -O0's, whose passes follow no chain; the machine's level is the next module's again.
     {
