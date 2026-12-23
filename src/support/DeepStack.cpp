@@ -1,6 +1,7 @@
 // src/support/DeepStack.cpp
 #include "support/DeepStack.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 
@@ -22,7 +23,11 @@
 #include <pthread/qos.h>
 #include <xlocale.h>
 #elif defined(__linux__)
+#include <cstdlib>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #endif
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
@@ -38,6 +43,32 @@ namespace fminus::detail
         // The stacks asked for, in order, until the system gives a thread: the second for a process whose address space
         // is limited (ulimit -v), and still enough for the deepest syntax tree and the longest chain of values.
         constexpr std::size_t kStacks[] = {kDeepStackBytes, kDeepStackBytes / 4};
+
+        // The most of the address space left that a stack may take, as a divisor: the compile needs the rest. LLVM ends
+        // the process when it is refused memory, and a program that nests little compiles on any stack.
+        constexpr std::size_t kShare = 4;
+
+        // How much more address space this process may map: all there is, but for one whose limit (RLIMIT_AS) Linux
+        // keeps it to. Worked out, not tried: another thread's allocation could fail while a trial mapping stood.
+        std::size_t addressSpaceLeft() noexcept
+        {
+#if defined(__linux__)
+            rlimit limit{};
+            if (getrlimit(RLIMIT_AS, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY)
+                return SIZE_MAX;
+            std::size_t mapped = 0;   // statm's first number, in pages
+            if (const int file = open("/proc/self/statm", O_RDONLY | O_CLOEXEC); file >= 0)
+            {
+                char text[32] = {};
+                if (read(file, text, sizeof text - 1) > 0)
+                    mapped = std::strtoul(text, nullptr, 10) * static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+                close(file);
+            }
+            return limit.rlim_cur > mapped ? static_cast<std::size_t>(limit.rlim_cur) - mapped : 0;
+#else
+            return SIZE_MAX;
+#endif
+        }
 
         // The thread's floating-point control register: FPCR on arm64, MXCSR on x86-64.
         std::uint64_t floatingPointMode() noexcept
@@ -222,9 +253,10 @@ namespace fminus::detail
             return;
         }
         Job job{work, context};
+        const std::size_t most = addressSpaceLeft() / kShare;
         for (const std::size_t bytes : kStacks)
         {
-            if (!onThread(job, bytes))
+            if (bytes > most || !onThread(job, bytes))
                 continue;
             if (job.thrown)
                 std::rethrow_exception(job.thrown);

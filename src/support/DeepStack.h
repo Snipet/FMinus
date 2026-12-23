@@ -39,9 +39,10 @@ namespace fminus
     // threw is thrown again here. The thread has what the caller's has of its own and a compile could tell apart: the
     // floating-point mode (rounding, flush-to-zero: LLVM folds constants in it), the locale, and the priority (macOS's
     // quality of service). The caller waits, so `work` may use its locals and whatever it holds; it must not take a
-    // lock the caller has. Called from inside `work`, it calls its own where it is. When the system has no thread to
-    // give, `work` runs on the caller's, as deep as that one goes. Never on an audio thread, like everything that
-    // compiles.
+    // lock the caller has. Called from inside `work`, it calls its own where it is. In a process whose address space
+    // is limited (ulimit -v, on Linux) the stack is smaller, a quarter of what is left at most. When the system has no
+    // thread to give, or too little is left, `work` runs on the caller's, as deep as that one goes. Never on an audio
+    // thread, like everything that compiles.
     template <typename Work>
     std::invoke_result_t<Work&> onDeepStack(Work work)
     {

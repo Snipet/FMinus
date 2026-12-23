@@ -35,10 +35,12 @@ gain(in, out, n, 0.5f);                                       // one call a bloc
 - **Threads.** `compile()` and the first look-up of each function run LLVM's optimiser and code generator while the
   calling thread waits: they take milliseconds and allocate. What recurses with a program's nesting runs on threads
   of FMinus's own with a stack of 256 MB (address space, not memory, in a process that has called `mlockall` too), made
-  for the call and gone when it returns, so a host may compile on a thread with a small stack; the include resolver is
-  called on the thread that called `compile()`. The call waits for those threads, and a new one may need the dynamic
-  loader's lock, so never compile where the caller holds it (in Windows' `DllMain`, or in the constructor of a
-  library's static object, as the library loads): the two would wait for ever. Different programs may compile on different threads at once.
+  for the call and gone when it returns, so a host may compile on a thread with a small stack (in a process whose
+  address space is limited, `ulimit -v`, FMinus's takes a quarter of what is left at most, and under 64 MB the compiler
+  makes do with the host's own); the include resolver is called on the thread that called `compile()`. The call waits
+  for those threads, and a new one may need the dynamic loader's lock, so never compile where the caller holds it (in
+  Windows' `DllMain`, or in the constructor of a library's static object, as the library loads): the two would wait for
+  ever. Different programs may compile on different threads at once.
   In a plugin, compile off the audio thread and hand the pointer over (below). A program's `parallel for` and
   `parallel { }` run on FMinus's pool, shared by every `Program` in the process: the first with a region starts it
   when it compiles (a thread for each core but one) and the last one's destructor stops it. The thread that calls the

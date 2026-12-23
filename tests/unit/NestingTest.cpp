@@ -28,7 +28,9 @@
 
 #if defined(__linux__)
 #include <fstream>
+#include <pthread.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -396,5 +398,44 @@ TEST_CASE("the deep stack takes the memory it touches in a process that locks it
     munlockall();
     REQUIRE(before > 0);
     CHECK(within - before < 32);
+}
+
+TEST_CASE("the deep stack leaves a process of limited address space most of it", "[nesting]")
+{
+    // Under ulimit -v a stack of 256 MB that just fitted left the compiler too little, and LLVM, refused memory, ended
+    // the process on programs that compiled without that stack.
+    const auto stack = [] {   // of the calling thread, in MB, its guard with it
+        pthread_attr_t attributes;
+        std::size_t bytes = 0;
+        if (pthread_getattr_np(pthread_self(), &attributes) == 0)
+        {
+            pthread_attr_getstacksize(&attributes, &bytes);
+            pthread_attr_destroy(&attributes);
+        }
+        return (bytes + (std::size_t{1} << 20) - 1) >> 20;
+    };
+    rlimit before{};
+    REQUIRE(getrlimit(RLIMIT_AS, &before) == 0);
+    if (before.rlim_cur != RLIM_INFINITY)
+        SKIP("this process's address space is limited already");
+    CHECK(fminus::onDeepStack(stack) == 256);
+
+    // The stack `work` gets where the process may map `megabytes` more, 0 for the caller's.
+    const auto withLeft = [&](std::size_t megabytes) {
+        std::size_t pages = 0;
+        std::ifstream("/proc/self/statm") >> pages;
+        rlimit limit = before;
+        limit.rlim_cur = pages * static_cast<std::size_t>(sysconf(_SC_PAGESIZE)) + (megabytes << 20);
+        REQUIRE(setrlimit(RLIMIT_AS, &limit) == 0);
+        const std::thread::id caller = std::this_thread::get_id();
+        const std::size_t got = fminus::onDeepStack(
+            [&] { return std::this_thread::get_id() == caller ? std::size_t{0} : stack(); });
+        REQUIRE(setrlimit(RLIMIT_AS, &before) == 0);
+        return got;
+    };
+    CHECK(withLeft(1100) == 256);
+    CHECK(withLeft(900) == 64);
+    CHECK(withLeft(300) == 64);
+    CHECK(withLeft(200) == 0);
 }
 #endif

@@ -229,6 +229,9 @@ is no error a compiler can report: it ends the process. 512 KB hold a sum of 730
   every page of a mapping that may be written, as it is made: 256 MB and some 100 ms for a stack that `pthread_create`
   maps. So on Linux FMinus maps it, with no access, unlocks it, and only then lets it be written: it stays the size of
   what is touched.
+- **In a process whose address space is limited** (`ulimit -v`, `RLIMIT_AS`; Linux) the stack takes a quarter of what is
+  left at most: 256 MB where 1 GB is, 64 MB where 256 MB is, and below that the compiler runs on the caller's. LLVM
+  ends the process when it is refused memory, so the memory every compile needs comes before the depth few do.
 - **What does not recurse stays on the caller's thread**: the parser, whose stack Bison keeps on the heap, and with it
   the host's `#include` resolver, which may expect its own thread; the JIT's linker, which asks the dynamic loader for
   the process's symbols, whose lock the caller may hold (a static object of a library, made as the library loads:

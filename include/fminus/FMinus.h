@@ -47,8 +47,9 @@
 // priority. What the host gives compile() to call, Options::include, is called on the calling thread, and the program's
 // code is linked there. A program that nests past the limits (256 brackets of a kind, 256 loops, 16384 levels of an
 // expression or of else ifs: docs/language.md) does not compile, and a function that computes one value from the last
-// more than 65536 times over, however flat, compiles unoptimised. When the system has no thread to give, the compiler
-// runs on the caller's.
+// more than 65536 times over, however flat, compiles unoptimised. The stack is smaller in a process whose address space
+// is limited (ulimit -v, on Linux): a quarter of what is left at most. When the system has no thread to give, or under
+// 256 MB are left, the compiler runs on the caller's.
 //
 // As the call waits for a new thread, never compile, or look a function up first, where the caller holds the dynamic
 // loader's lock: in Windows' DllMain, or in the constructor of a library's static object, which runs as the library
