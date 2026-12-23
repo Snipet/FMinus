@@ -1257,11 +1257,11 @@ instructions:
             switch (op)
             {
             case ast::BinaryOp::Add:
-                return builder_.CreateNSWAdd(lhs, rhs);
+                return builder_.CreateAdd(lhs, rhs, "", false, !wraps_);   // nsw, unless an int wraps (below)
             case ast::BinaryOp::Subtract:
-                return builder_.CreateNSWSub(lhs, rhs);
+                return builder_.CreateSub(lhs, rhs, "", false, !wraps_);
             case ast::BinaryOp::Multiply:
-                return builder_.CreateNSWMul(lhs, rhs);
+                return builder_.CreateMul(lhs, rhs, "", false, !wraps_);
             case ast::BinaryOp::Divide:
                 return builder_.CreateSDiv(lhs, rhs);
             case ast::BinaryOp::Remainder:
@@ -1272,12 +1272,13 @@ instructions:
 
 These are clang's. `sdiv` and `srem` truncate toward zero, as C's `/` and `%` do, and dividing by zero is undefined
 (AArch64's `sdiv` gives 0; x86's `idiv` traps). The `nsw` ("no signed wrap") flags say what C says, that signed
-overflow is undefined, and they matter to the optimiser. In `s += p[i + k]`, the address needs `i + k` as 64 bits.
-With `nsw`, `sext(i + k)` is `sext(i) + sext(k)`: LLVM sign-extends `k` once, before the loop, and counts `i` in 64
-bits. Without it, `i + k` might wrap, so a `sext` stays in every iteration of the vectorised loop. To see it, put
-that loop in a file and compare `fminus sum.fm -O0 | opt -passes='default<O2>' -S` with the same after `sed 's/
-nsw//g'` (LLVM's `opt` is in `.deps/install/llvm-…/bin`). A language that wants wrapping, as `-fwrapv` gives C,
-drops the flags and pays that.
+overflow is undefined, and they matter to the optimiser.
+In `s += p[i + k]`, the address needs `i + k` as 64 bits. With `nsw`, `sext(i + k)` is `sext(i) + sext(k)`: LLVM
+sign-extends `k` once, before the loop, and counts `i` in 64 bits. Without it, `i + k` might wrap, so a `sext` stays in
+every iteration of the vectorised loop. To see it, put that loop in a file and compare `fminus sum.fm -O0 | opt
+-passes='default<O2>' -S` with the same after `sed 's/ nsw//g'` (LLVM's `opt` is in `.deps/install/llvm-…/bin`). A
+language that wants wrapping, as `-fwrapv` gives C, drops the flags and pays that; FMinus does in a program compiled
+with the loop budget (recipe 29) or bounds checks (recipe 30), which must hold for what the machine computes.
 
 Conversions between scalars are C's, in `convert`: `sitofp` from `int` to `float` (exact up to 2^24, rounded beyond),
 `fptosi` back (toward zero; out of range, undefined), `zext` from `bool`, and `icmp ne 0` to `bool`. `i *= 1.5f`
@@ -1357,8 +1358,7 @@ more.
         llvm::Value* address = pointer.ir;
         if (index)
         {
-            llvm::Value* offset = convert(*index, ast::Type::Int, location, Use::Initializing);   // a bool: 0 or 1
-            offset = builder_.CreateSExt(offset, builder_.getInt64Ty(), "idxprom");
+            llvm::Value* offset = widened(location, *index, "idxprom");   // an int, sign-extended (a bool: 0 or 1)
             address = builder_.CreateInBoundsGEP(typeOf(type), pointer.ir, offset, "arrayidx");
         }
         return LValue{address, type, pointer.type.pointeeConst, "", type, {}};
@@ -1367,7 +1367,8 @@ more.
 That is clang's IR to the name: the index sign-extended to 64 bits (`idxprom`), since it is a signed `int` and
 addresses are 64 bits, then a `getelementptr inbounds` of the element type (`arrayidx`). LLVM's pointers are opaque
 (`ptr`), so the element type rides on the GEP and on each load and store, never on the pointer. `inbounds` is C's
-promise that the address stays inside the object the pointer points into (or one past its end). As in C, `i[p]` is
+promise that the address stays inside the object the pointer points into (or one past its end). (Where an `int` wraps,
+`widened` works out the `+`, `-` and `*` an index is written with in 64 bits: recipe 29.) As in C, `i[p]` is
 `p[i]`: `lvalue` swaps the two when only the index is a pointer. An element through a `const T*` is read-only:
 "read-only variable is not assignable", clang's words for it.
 
@@ -3368,7 +3369,8 @@ function is marked `mustprogress`, which C does not imply (C++ does).
 
 In a program compiled with the loop budget (recipe 29) `mustProgress` marks nothing. The budget's pass runs last, and a
 marked loop the optimiser proves endless, a `while (k < 8)` whose `++k` was forgotten, is gone by then: LLVM puts an
-`unreachable` in its place, and a call runs on into whatever code follows the function.
+`unreachable` in its place, and a call runs on into whatever code follows the function. Without the budget that is what
+such a loop does in FMinus, as it may in C.
 
 So a loop with a non-constant condition that runs for ever without effects is undefined, as in C, and LLVM may delete a
 loop whose results go unused without proving that it ends. In `progress.fm`, the Collatz steps, which no one has proved
@@ -5099,8 +5101,8 @@ if (program->loopBudgetExceeded())                            // it returned ear
 ```
 
 The counting is a pass of FMinus's own, the last of the pipeline, so nothing the optimiser decides depends on it: a call
-that stays within its budget computes what it would without it, bit for bit, and runs at the same speed (Measurements,
-below).
+that stays within its budget computes what it would without it, bit for bit, and, in most programs, runs at the same
+speed (Measurements, below, has the ones that do not).
 
 ### What counts
 
@@ -5189,11 +5191,57 @@ with almost no more work in it. Folding the check into the loop's own branch (`b
 `!unpredictable`, without which SelectionDAG splits an `or` of conditions into two branches) got the `tanhf` loop to 4%
 and made the voices' 14%. Charged before it starts, a counted loop is the code it was.
 
-The price is one assumption. ScalarEvolution's count may rest on what C leaves undefined: `for (int i = 0; i != n; i +=
-2)` with an odd `n` never ends, through an `int` that overflows, and C lets the optimiser assume it does not (the loop
-is marked `llvm.loop.mustprogress`, recipe 19, and the `add` is `nsw`). Such a loop is charged the count the optimiser
-assumed, and runs as the machine code runs it. Most do end: the vectoriser's trip count and IndVarSimplify's rewritten
-exit test follow the same count.
+### What the optimiser may not assume
+
+The pass can count only the loops that are there, and only what the machine code takes. So a program compiled with the
+budget leaves the optimiser nothing of a loop to assume that C leaves undefined:
+
+- **That it ends.** No loop is marked `llvm.loop.mustprogress` (recipe 19). A loop LLVM proves endless would be an
+  `unreachable` before the pass saw it, and the call would run on past the function's end, which took the host with it
+  as often as not.
+- **That its ints do not overflow.** An `int` wraps (`wraps_`, `Lowering.h`: `+`, `-` and `*` without `nsw`).
+  `for (int i = 0; i != n; i += 2)` with an odd `n` never ends; under `nsw` ScalarEvolution takes it to end about where
+  it passes `n`, and it was charged that count once and ran for ever. Wrapping, it has no count, and counts a branch
+  back at a time. It buys more than the count: `seed = seed * 1664525 + 1013904223` gives the negative half of its noise
+  at every level.
+- **That its pointers stay in their arrays.** `for (const float* q = p; q != p + n; q += 2)` is the same loop, and its
+  GEPs are `inbounds`, which ScalarEvolution counts by too. The optimiser keeps those, but `plan` works out the counts
+  without them: a loop whose count rests on them counts a branch back at a time, once it has checked that as much is
+  left (so a loop up to an end below its start, which has 2^62 to go, still stops before it writes a thing).
+
+The price is `-fwrapv`'s (recipe 10), paid wherever the optimiser would need to know that an `int` does not overflow and
+cannot see it. `for (int i = 0; i < n; ++i)` says so itself, and two rules spare most of the others:
+
+- **The `+`, `-` and `*` an index is written with are worked out in 64 bits** (`widened`, `Memory.cpp`). `in[i + j]` is
+  the element `i + j`, whatever the two are, so LLVM counts `i` in 64 bits and extends `j` once, as it does by `nsw`.
+  Only what the index is written with: an `int` a variable holds, or that the index stores in one on its way (`t[h *=
+  k]`, `t[++i]`), is what it wrapped to, so that `if (at >= 0 && at < 8) t[at]` reads what it tested. (The same product
+  written twice does not agree with itself so: `if (i * k >= 0 && i * k < 8) t[i * k]` tests what an `int` wraps to, and
+  reads at the whole product. C leaves both undefined.) The 64-bit operations carry no `nsw`: a sum of products of
+  `int`s may pass even an `i64`, and a bounds check's own compare must not rest on what is undefined.
+- **A `for` that counts its own `int` up by a constant ends before its step would pass the greatest `int`**
+  (`endBeforeItWraps`, `Statements.cpp`). `i < n; i += 2` tests `i` against the lesser of `n` and 2147483646, and `i +
+  poly_lanes() <= n; i += poly_lanes()` likewise:
+
+  ```llvm
+  for.cond:
+    %i1 = load i32, ptr %i, align 4, !tbaa !5
+    %n2 = load i32, ptr %n.addr, align 4, !tbaa !5
+    %end = call i32 @llvm.smin.i32(i32 %n2, i32 2147483646)
+    %cmp = icmp slt i32 %i1, %end
+  ```
+
+  Then `i + 2` never overflows, which ScalarEvolution sees from the range of `%end`: the loop has a count, and
+  vectorises. Without it, the step may wrap near the greatest `int`, and mid/side over interleaved samples took 2.7
+  times as long, a gain of two samples a step 4.9 times. An iteration the loop loses by it is one whose step C leaves
+  undefined, so a loop that a `break` or a `return` may leave first, or whose body sets its `int`, is left as it is.
+
+What still pays keeps a `sext` in every iteration, or has no count: an index that is a sum an `int` holds first (`const
+int at = i + j; ... in[at]`) or that a function is handed (`at(in, i + j)`), a loop that steps by what is no constant
+(`i += hop`), and a `while` that steps by more than one. The first is the one to look out for, in an inner loop as light
+as a FIR's or an FFT's, and the sum written in the brackets avoids it. (Working out the variable's sum in 64 bits too
+would spare most of it, but `at` could then pass a test that its element does not.) Measurements, below, has what each
+costs.
 
 ### Stopping, and returning
 
@@ -5323,25 +5371,30 @@ compare-and-swap loop on x86-64).
 
 - **Off, the default**, nothing: the module has no flag, no global and no check (`loop-budget.fm`'s `OFF`).
 - **On**, a call within its budget computes what it does without it, bit for bit, at every level (`LoopBudgetTest.cpp`
-  compares kernels of each kind, and the measurements below every example's); a program cannot name a function
-  `fminus_rt_loop_budget`; compile() generates the machine code; the IR shows the checks and the attributes above. A
-  call that runs out leaves its instance as the optimised code had it, which the host re-initialises.
-- **What it does not catch**: a loop charged a count it will not keep (undefined behaviour, above); a recursion deeper
-  than the stack, which overflows it before a larger budget runs out; time spent outside the program, in an external
-  function it calls; and a loop whose iterations are each slow, which a count of iterations does not see as time. A
-  budget of iterations is no clock, and a host that wants one sets the budget from what its blocks take.
+  compares kernels of each kind, and the measurements below every example's), but where an `int` overflows, which wraps
+  with the budget and is undefined without; a program cannot name a function `fminus_rt_loop_budget`; compile()
+  generates the machine code; the IR shows the checks and the attributes above. A call that runs out leaves its instance
+  as the optimised code had it, which the host re-initialises.
+- **What it does not catch**: a recursion deeper than the stack, which overflows it before a larger budget runs out;
+  time spent outside the program, in an external function it calls; and a loop whose iterations are each slow, which a
+  count of iterations does not see as time. A budget of iterations is no clock, and a host that wants one sets the
+  budget from what its blocks take.
 
 ### Tests
 
 - `tests/unit/LoopBudgetTest.cpp`, in the JIT at each level: a loop that never ends returns early with the flag, and
-  `left` at -1; unlimited until set, what is left carried to the next call, and a `while`'s exact count at `-O0`; a
-  counted (vectorised) loop charged before it starts, all of it or none, its charge exactly what it takes; -1 left
-  after a stop, so that a pointer loop charged 2^62 - 2 stops however many calls run out; a loop over bytes (IR by
-  hand), whose count may not fit an `int64_t`, counted a branch back at a time; a loop's stores to its output there up
-  to the branch back where it stopped; a stopped oscillator's `phase` not stored at all, at no point of the source; a
-  recursion's calls counted (`fib(10)`'s 177 at `-O0`), and every caller returning 0 when the deepest runs out; kernels
-  of each kind (a vectorised loop of `tanhf` and `sinf`, a recurrence of a `float4`'s coefficients, nested loops,
-  `while` loops in a `for`) bit for bit with and without the budget; the reserved name.
+  `left` at -1; so do loops LLVM can prove endless (a forgotten step, a flag never set), and one whose `int` or whose
+  pointer steps past its end; a loop that counts past the greatest `int` ends where it wraps, and a `for` that counts up
+  by a constant before it does, but for one a `return`, a `break` or its own body may end; an index that an `int` holds
+  is what it wrapped to, and one written as a product is not; a loop that steps by two vectorises; unlimited until set,
+  what is left carried to the next call, and a `while`'s exact count at `-O0`; a counted (vectorised) loop charged
+  before it starts, all of it or none, its charge exactly what it takes; -1 left after a stop, so that a pointer loop
+  charged 2^62 - 2 stops however many calls run out; a loop over bytes (IR by hand), whose count may not fit an
+  `int64_t`, counted a branch back at a time; a loop's stores to its output there up to the branch back where it
+  stopped; a stopped oscillator's `phase` not stored at all, at no point of the source; a recursion's calls counted
+  (`fib(10)`'s 177 at `-O0`), and every caller returning 0 when the deepest runs out; kernels of each kind (a vectorised
+  loop of `tanhf` and `sinf`, a recurrence of a `float4`'s coefficients, nested loops, `while` loops in a `for`) bit for
+  bit with and without the budget; the reserved name.
 - `tests/library/LoopBudgetTest.cpp`, through `Program`: the oscillator above, its infinite frequency stopped, the flag
   and -1 left, the next call stopped too, and run again on an instance made again; a negative budget is -1; bit for
   bit; a program without the budget; a `parallel for` whose iterations spin, on the pool and on one thread; an entry
@@ -5383,6 +5436,36 @@ blocks is in memory, a loop of a few instructions takes up to twice as long (the
 analyses, and the code it adds): the saturator 58 ms to 63, the convolver 98 to 114, under the same load. None of
 these kernels has a parallel region: a function a region's threads run writes its count back with an atomic min
 (`LDSMIN` on arm64) at each call and return instead of a store, which these numbers do not measure.
+
+What it costs that an `int` wraps, and that no loop is assumed to end, measured apart (x86-64, `-O2`, blocks of 512, one
+core, the best of 14 runs of 300, the two alternating; ns a sample with the budget, before and after):
+
+| Kernel | `nsw`, `mustprogress` | Neither | Change |
+|---|---|---|---|
+| a gain, `++i` | 0.082 | 0.082 | 0% |
+| a one-pole | 2.545 | 2.544 | 0% |
+| a 32-tap FIR, `in[i + j]` | 9.21 | 9.18 | 0% |
+| the same, `const int at = i + j;` and `in[at]` | 9.19 | 11.25 | +22% |
+| the same, `at(in, i + j)`, a function's `p[i]` | 9.18 | 11.25 | +23% |
+| a FIR whose length is not known, `in[i - j + 64]` | 7.55 | 7.74 | +3% |
+| the same, `const int at = i - j + 64;` and `in[at]` | 7.28 | 11.55 | +59% |
+| an FFT's butterflies, `out[i + j]` and `out[i + j + half]` | 1.68 | 2.00 | +19% |
+| the same, `const int p = i + j;` and `const int q = p + half;` | 1.50 | 2.87 | +91% |
+| mid and side of interleaved samples, `i += 2` | 0.136 | 0.136 | 0% |
+| a gain of `in[i]` and `in[i + 1]`, `i += 2` | 0.072 | 0.073 | +1% |
+| the energy of frames of four, `i += 4` | 0.143 | 0.150 | +5% |
+| `poly` loops, `i + poly_lanes() <= n; i += poly_lanes()`: a gain | 0.092 | 0.092 | 0% |
+| the same, `tanhf` | 0.787 | 0.785 | 0% |
+| a gain, `i += hop`, `hop` a parameter | 0.197 | 0.257 | +31% |
+| the gain of `in[i]` and `in[i + 1]` in a `while (i + 1 < n)`, `i += 2` | 0.071 | 0.364 | 5.1 times |
+
+The noise is about 5% in the kernels under a tenth of a nanosecond, and 2% in the others. So a loop that steps by one or
+by a constant costs what it did, its index written in the brackets; a sum an `int` holds, or a function is handed, costs
+its `sext` an iteration, which a loop of one multiplication and one addition feels; and the last two, whose step may wrap
+as far as LLVM can see, do not vectorise. The FFT's in brackets pays for its middle loop, `i += len`, which starts an
+inner loop of one butterfly, then two, then four. The examples' own kernels (`biquad`, `voices`, `delay`, `convolver`,
+`saturator`) take the same time within the noise, 4%. Bounds checks alone cost the same but for the `while`, which
+vectorises, since there LLVM may still assume that a loop ends: the FIRs in an `int` +19% and +69%, the FFT +21%.
 
 ## Recipe 30: bounds checks, for development builds
 
@@ -5501,10 +5584,13 @@ bounds.fail:
 loads of a module's fields still leave the loop. Its arguments are the check's number, from 1, and the index. The
 optimiser then does what it does with any trap: it removes a check it can prove (in a `for` over the array whose own
 condition is the extent, `i <u 16` folds away from `-O1`), keeps the others, and moves no store past one, so the access
-a failed check guards never happens, and nor does anything after it. A check of an index that is a constant within the
-array is no check at all (`a[3]` costs nothing); one that is a constant outside it fails whenever it runs, and is a
-branch too (on `false`), so that what follows stays reachable to the code generator's own rules: a non-void function
-that can reach its end is the same error with the checks as without.
+a failed check guards never happens, and nor does anything after it. An `int` wraps in a program with the checks
+(`wraps_`, `Lowering.h`), as with the loop budget: under `nsw` the sum of two `int`s from 0 up is never below 0, so in
+`const int at = i + k; if (at < 8) return line[at];` the optimiser proved the check and removed it, and a sum past the
+greatest `int` read 4 GB before the array. A check of an index that is a constant within the array is no check at all
+(`a[3]` costs nothing); one that is a constant outside it fails whenever it runs, and is a branch too (on `false`), so
+that what follows stays reachable to the code generator's own rules: a non-void function that can reach its end is the
+same error with the checks as without.
 
 A trap can bound a loop: in `while (s < n) { s += 1.0f + a[i & 7]; i = i + 1; }` over a `float a[4]`, `i` cannot reach
 4, so the optimiser unrolls the loop into four iterations, with no loop left for the loop budget to count. And a loop
@@ -5628,7 +5714,8 @@ so a record of zeros is empty.
   same, byte for byte, as before the option existed (every example and every lit test's program, at `-O0`, `-O2` and
   `-O3`; `BoundsCheckTest.cpp` checks that the module has none of them).
 - **On**, a call within its arrays computes what it does without the checks, bit for bit (`BoundsCheckTest.cpp` and
-  `tests/library/BoundsCheckTest.cpp` compare a comb filter and the echo above); a program cannot name a function
+  `tests/library/BoundsCheckTest.cpp` compare a comb filter and the echo above), but where an `int` overflows, which
+  wraps with the checks and is undefined without; a program cannot name a function
   `fminus_rt_bounds`; compile() generates the machine code. A call whose check fails returns early, its instance as the
   optimised code had it, which the host re-initialises once it has cleared the record.
 - **What it does not catch**: an access through a pointer the program keeps (above), a heap block's or a host
@@ -5638,17 +5725,18 @@ so a record of zeros is empty.
 ### Tests
 
 - `tests/unit/BoundsCheckTest.cpp`, in the JIT at each level: an index outside its array stops the call and records the
-  check and the index (8, -1, 10^9); each check described where it is, the array as written (`taps`, `voices`,
+  check and the index (8, -1, 10^9), a sum past the greatest `int` too, held by an `int` or written as the index, and a
+  sum of products past an `int64_t`; each check described where it is, the array as written (`taps`, `voices`,
   `voices[v].taps`, `p->taps`, a `float4[2]`'s `w`, a pointer's `+`, a dereference's `*`); a pointer formed one past the
   end and no further, and the element it reaches; a stop returning through every caller (`-O0`, where the calls stay)
   with no write after the calls; the first failure kept, and while it is, a call returning once its first call of a
-  function with checks returns; a module's ring buffer, an array of modules, what lies past a field's array untouched;
-  a method called through a pointer into an array of modules (`(voices + n)->bump()`, `(&voices[n])->bump()`), checked
-  as an element, so that one past the end is formed but not called on; a `poly_load`'s and a `poly_store`'s lanes, a
-  masked one's only those taken; a parallel region's part failing, the code after the region not run; a loop the
-  optimiser proves within its array with no check; a comb filter bit for bit with and without; the loop budget and the
-  checks together, the budget's count written back on a check's return; nothing of the checks without the option; a
-  constant index outside its array, and the same errors with and without; the reserved name.
+  function with checks returns; a module's ring buffer, an array of modules, what lies past a field's array untouched; a
+  method called through a pointer into an array of modules (`(voices + n)->bump()`, `(&voices[n])->bump()`), checked as
+  an element, so that one past the end is formed but not called on; a `poly_load`'s and a `poly_store`'s lanes, a masked
+  one's only those taken; a parallel region's part failing, the code after the region not run; a loop the optimiser
+  proves within its array with no check; a comb filter bit for bit with and without; the loop budget and the checks
+  together, the budget's count written back on a check's return; nothing of the checks without the option; a constant
+  index outside its array, and the same errors with and without; the reserved name.
 - `tests/library/BoundsCheckTest.cpp`, through `Program`: the echo above, its long delay stopped and reported (file,
   line, column, array, type, extent, index, width, message), the first failure kept, cleared and run again; an `init`
   run at `-O0` before the record is cleared stopping after its first call, the instance half set up, and run whole
@@ -5679,6 +5767,10 @@ and 4.4. The comb and the FIR pay for the field each updates every sample, a sto
 the loop (Where the checks go, above); the wavetable's and the voices' checks hide in their loops' latency, and the gain
 has none. Compiling takes as long, within the noise: `examples/voices/`, whose program has seven checks, 11.4 ms without
 them and 11.7 with. These are development builds; without the option nothing is checked, and nothing costs anything.
+
+These were taken when an `int` was still undefined past its range with the checks. That it wraps costs what it costs
+with the loop budget (recipe 29, Measurements): nothing where the index is written as a sum in its brackets, and tens of
+percent in a FIR's or an FFT's inner loop where an `int` holds the sum first.
 
 ## Recipe 31: conditional compilation, `#if` and `#ifdef`
 

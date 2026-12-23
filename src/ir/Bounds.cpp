@@ -64,7 +64,8 @@ namespace fminus::ir::detail
     }
 
     // The index from the array's first of the element `index` (an i64, or null for 0) on from `extent`'s pointer. The
-    // indexes are ints widened, and their sums do not overflow an i64.
+    // indexes are ints widened, or worked out in 64 bits (widened(), Memory.cpp), where a sum of products may wrap: the
+    // sum carries no nsw, so that the check compares what the machine has.
     llvm::Value* Lowering::elementOf(const Extent& extent, llvm::Value* index)
     {
         if (extent.offset == nullptr)

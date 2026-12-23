@@ -8,10 +8,13 @@
 // back to its header; and a function that can call itself again one where it starts.
 //
 // The pass runs last, after every other pass of the pipeline (support/HostTarget.cpp), so it changes no decision the
-// optimiser makes: a loop vectorises, unrolls or disappears as it would without the budget, and the code it adds only
-// counts and branches, so a call that stays within its budget computes what it would without it, bit for bit. What it
-// counts is the optimised code's loops: a vectorised loop's branches back, one for each vector of samples, and its
-// remainder's; nothing for a loop the optimiser unrolled or removed.
+// optimiser makes, and the code it adds only counts and branches: a call that stays within its budget computes what it
+// would without it, bit for bit. What it counts is the optimised code's loops: a vectorised loop's branches back, one
+// for each vector of samples, and its remainder's; nothing for a loop the optimiser unrolled or removed.
+//
+// It can stop only a loop that is still there, for as long as the loop really runs. So the code generator leaves the
+// optimiser nothing to assume that C leaves undefined, in a program with the budget: no loop is marked to end
+// (ir/Statements.cpp, mustProgress), and an int that overflows wraps (ir/Lowering.h, wraps_).
 //
 // The budget is the symbol fminus_rt_loop_budget, a { i64 left; i32 stopped } (runtime/Runtime.h), which the module
 // defines (ir::lower, loopBudgetGlobal below), unlimited until the host sets it: in the JIT, each program's own. A

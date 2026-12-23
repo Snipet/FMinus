@@ -527,8 +527,7 @@ namespace fminus::ir::detail
             // say, or in a method without a loop, inlined into its caller's): LLVM's loop vectoriser versions the
             // loop on the stride being 1. In a copy the stride and the test are constants, and the read is the load
             // alone, or the value.
-            llvm::Value* offset = builder_.CreateSExt(convert(at, ast::Type::Int, location, Use::Initializing),
-                                                      builder_.getInt64Ty(), "idxprom");
+            llvm::Value* offset = widened(location, at, "idxprom");
             atEntry(field, true);
             const StreamRead stream = flatStreams_.at(field);
             llvm::Value* step =   // i times 0 or 1: it never wraps

@@ -556,13 +556,15 @@ C keeps the enumerated type, and `lowerSwitch` reads it for clang's `-Wswitch`, 
   vector when either is one. On `float`s it is `fneg`, `fadd`, `fsub`, `fmul`, `fdiv` and `frem` with no fast-math
   flags, so it is IEEE exact, as clang does with `-ffp-contract=off`. `frem` is `%`, with `fmodf`'s semantics; AArch64
   has no instruction for it, so it becomes a call to `fmodf`. On `int`s it is clang's: `add nsw`, `sub nsw`, `mul
-  nsw` (signed overflow is undefined, which lets LLVM widen a loop counter), `sdiv` and `srem`, and signed `icmp`s;
-  `&`, `|`, `^` and `~` are `and`, `or`, `xor` and an `xor` with -1, and the shifts a `shl` (no `nsw`) or an `ashr` of
-  the count's low five bits (`and 31`, OpenCL C's definition), so that no shift is poison. The bitwise operators take
-  ints only: a float, a vector or a pointer is clang's "invalid operands to binary expression".
-  With a pointer, it is pointer arithmetic (`pointerArithmetic`): `p + i` is a `getelementptr`, `p - q` LLVM's
-  `CreatePtrDiff` (the addresses' difference divided by the element's size), and comparisons are unsigned `icmp`s of
-  the addresses.
+  nsw` (signed overflow is undefined, which lets LLVM widen a loop counter; with the loop budget or bounds checks an
+  `int` wraps, and they carry no flag: `wraps_`), `sdiv` and `srem`, and signed `icmp`s; `&`, `|`, `^` and `~` are
+  `and`, `or`, `xor` and an `xor` with -1, and the shifts a `shl` (no `nsw`) or an `ashr` of the count's low five bits
+  (`and 31`, OpenCL C's definition), so that no shift is poison. The bitwise operators take ints only: a float, a
+  vector or a pointer is clang's "invalid operands to binary expression".
+  With a pointer, it is pointer arithmetic (`pointerArithmetic`): `p + i` is a `getelementptr` (its `i`, like an
+  index, an `i64`: `widened`, which works out the `+`, `-` and `*` it is written with in 64 bits where an `int` wraps),
+  `p - q` LLVM's `CreatePtrDiff` (the addresses' difference divided by the element's size), and comparisons are unsigned
+  `icmp`s of the addresses.
 - **Calls** first try a method of the module, then the runtime's other builtins (`kRuntimeBuiltins`: `bytes_floats`,
   `bytes_pcm16`, and those that take a string literal, a parameter of their own kind, `Param::String` or
   `Param::Format`), whose arguments are lowered as their parameters say: a literal is a private constant, passed as
@@ -603,7 +605,7 @@ C keeps the enumerated type, and `lowerSwitch` reads it for clang's `-Wswitch`, 
   `cond.false` and `cond.end` for `?:`, `if.then`, `while.cond`, `for.inc`, `sw.bb`, `sw.default` and `sw.epilog`
   for a `switch`, LLVM's instruction, ... A `?:` with a vector condition is a `select` instead, lane by lane. A loop
   whose condition is not a constant expression carries clang's `llvm.loop.mustprogress` on its branches back, as C11
-  allows (recipe 19), but with the loop budget, which has to find the loop there (recipe 29).
+  allows (recipe 19), but not with the loop budget, which has to find the loop there (recipe 29).
 - **On an error**, the lowering reports it, in clang's words, and returns `llvm::PoisonValue`. The IR stays
   well-formed, the next error is still found, and the module is thrown away at the end: `lower` returns null when
   `diagnostics.hasErrors()`.
@@ -672,10 +674,12 @@ C keeps the enumerated type, and `lowerSwitch` reads it for clang's `-Wswitch`, 
     function writes -1 to it, sets the flag and returns, and each function that called it returns after the call (a
     function a parallel region's threads run writes its count back with an atomic min, so it never goes up during a
     call). Last, so it changes no decision the pipeline makes: within its budget a call computes what it did, bit for
-    bit. A function it changed carries the attribute `fminus-loop-budget` (`"counts"` or `"returns"`), and the pass
-    leaves it alone when it runs again; an executable's C main, the host there, carries `fminus-loop-budget-host`, is
-    never changed, and calls the program's `main` through a laundered address, so that nothing the optimiser finds of
-    `main` before the pass changes the code after the call.
+    bit. What the pipeline may assume, the code generator settles as it writes the module: with the option no loop is
+    said to end, and an `int` wraps, so that the counts are the machine's (a `for` that counts up by a constant ends
+    before its step would, so that it keeps its count). A function it changed carries the attribute
+    `fminus-loop-budget` (`"counts"` or `"returns"`), and the pass leaves it alone when it runs again; an executable's
+    C main, the host there, carries `fminus-loop-budget-host`, is never changed, and calls the program's `main` through
+    a laundered address, so that nothing the optimiser finds of `main` before the pass changes the code after the call.
 
   The flags travel with the module, so the JIT, `fminus` and executables get them without a new argument. Recipe 6
   adds a pass the same way.

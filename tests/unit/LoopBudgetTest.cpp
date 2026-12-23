@@ -126,6 +126,227 @@ TEST_CASE("a loop the optimiser can prove endless stays one, which the budget st
     }
 }
 
+TEST_CASE("an int wraps under the budget, so a loop that steps past its end is counted as it runs", "[budget]")
+{
+    for (int level = 0; level <= 3; ++level)
+    {
+        INFO("-O" << level);
+        auto jit = compileAt("float past(int n)\n"
+                             "{\n"
+                             "    float s = 0;\n"
+                             "    for (int i = n; i != 0; i -= 2)\n"
+                             "        s = s * 0.5f + 1;\n"
+                             "    return s;\n"
+                             "}\n"
+                             "int noise(int n)\n"
+                             "{\n"
+                             "    int seed = 1;\n"
+                             "    int below = 0;\n"
+                             "    for (int i = 0; i < n; ++i)\n"
+                             "    {\n"
+                             "        seed = seed * 1664525 + 1013904223;\n"
+                             "        if (seed < 0)\n"
+                             "            ++below;\n"
+                             "    }\n"
+                             "    return below;\n"
+                             "}\n"
+                             "int less(int a) { return -a; }\n",
+                             level);
+        REQUIRE(jit);
+        fminus_rt_loop_budget_state& budget = budgetOf(*jit);
+        auto* past = lookup<float(int)>(*jit, "past");
+        arm(budget, 1'000'000);
+        CHECK(past(2) == 1.0f);
+        CHECK(budget.stopped == 0);
+        arm(budget, 1'000'000);
+        CHECK(past(257) == 0.0f);   // 257, 255, ... 1, -1, ...: never 0
+        CHECK(budget.stopped == 1);
+        arm(budget, 1'000'000);
+        CHECK(lookup<int(int)>(*jit, "noise")(1000) == 512);
+        CHECK(lookup<int(int)>(*jit, "less")(std::numeric_limits<int>::min()) == std::numeric_limits<int>::min());
+    }
+}
+
+TEST_CASE("a loop that counts up to the greatest int and past it computes one answer at every level", "[budget]")
+{
+    // Each ends where its int wraps to a negative one. Under nsw it never does, and the optimiser, which the loops'
+    // conditions told that they end (they are no constants), left an `unreachable`, which the call ran past.
+    for (int level = 0; level <= 3; ++level)
+    {
+        INFO("-O" << level);
+        const auto halving = [](const std::string& name, const std::string& loop) {
+            return "float " + name + "(float x)\n{\n    float s = x;\n    for (" + loop
+                   + ")\n        s = s * 0.5f + x;\n    return s;\n}\n";
+        };
+        auto jit = compileAt(halving("doubled", "int i = 1; i > 0; i += i")
+                                 + halving("near", "int i = 2147483640; i > 0; ++i")
+                                 + halving("far", "int i = 0; i >= 0; i += 268435456"),
+                             level);
+        REQUIRE(jit);
+        fminus_rt_loop_budget_state& budget = budgetOf(*jit);
+        arm(budget, 1'000'000);
+        CHECK(lookup<float(float)>(*jit, "doubled")(1.0f) == 2.0f);       // 31 halvings
+        CHECK(lookup<float(float)>(*jit, "near")(1.0f) == 1.99609375f);   // 8: 2 - 2^-8
+        CHECK(lookup<float(float)>(*jit, "far")(1.0f) == 1.99609375f);
+        CHECK(budget.stopped == 0);
+    }
+}
+
+TEST_CASE("a for that counts up by a constant ends where its step would pass the greatest int", "[budget]")
+{
+    // Wrapped, its int would go on below 0, for ever. Every iteration of such a loop takes its step, so the ones it
+    // loses are ones C leaves undefined; a loop that a return or a break leaves, or that sets its int itself, loses
+    // none.
+    for (int level = 0; level <= 3; ++level)
+    {
+        INFO("-O" << level);
+        std::string errors;
+        const auto counting = [](const std::string& name, const std::string& loop) {
+            return "int " + name + "(int i0, int n)\n{\n    int k = 0;\n    for (int i = i0; " + loop
+                   + ")\n        k = i;\n    return k;\n}\n";
+        };
+        auto jit = compileAt(counting("below", "i < n; i += 4") + counting("upTo", "i <= n; ++i")
+                                 + counting("whole", "i + 4 <= n; i = 4 + i") + counting("doubled", "i <= n; i += i")
+                                 + "int found(int i0, int n, int what)\n"
+                                   "{\n"
+                                   "    for (int i = i0; i <= n; ++i)\n"
+                                   "        if (i == what)\n"
+                                   "            return i;\n"
+                                   "    return -1;\n"
+                                   "}\n"
+                                   "int left(int i0, int n)\n"
+                                   "{\n"
+                                   "    int k = 0;\n"
+                                   "    for (int i = i0; i < n; i += 2)\n"
+                                   "    {\n"
+                                   "        k = i;\n"
+                                   "        if (i == n - 1)\n"
+                                   "            break;\n"
+                                   "    }\n"
+                                   "    return k;\n"
+                                   "}\n"
+                                   "int again(int i0, int n)\n"
+                                   "{\n"
+                                   "    int k = 0;\n"
+                                   "    for (int i = i0; i <= n; ++i)\n"
+                                   "    {\n"
+                                   "        ++k;\n"
+                                   "        if (i == n)\n"
+                                   "            n = i = 10;\n"
+                                   "    }\n"
+                                   "    return k;\n"
+                                   "}\n",
+                             level, true, &errors);
+        INFO(errors);
+        REQUIRE(jit);
+        constexpr int greatest = std::numeric_limits<int>::max();
+        fminus_rt_loop_budget_state& budget = budgetOf(*jit);
+        const auto last = [&](const char* name, int from, int n) {
+            arm(budget, 1000);
+            const int k = lookup<int(int, int)>(*jit, name)(from, n);
+            CHECK(budget.stopped == 0);
+            return k;
+        };
+        CHECK(last("below", 0, 10) == 8);
+        CHECK(last("below", greatest - 9, greatest - 4) == greatest - 5);
+        CHECK(last("below", greatest - 9, greatest) == greatest - 5);
+        CHECK(last("upTo", greatest - 9, greatest - 1) == greatest - 1);
+        CHECK(last("upTo", greatest - 9, greatest) == greatest - 1);
+        CHECK(last("whole", 0, 12) == 8);
+        CHECK(last("whole", greatest - 11, greatest) == greatest - 11);
+        CHECK(last("doubled", 3, 100) == 96);   // no constant: left alone
+        CHECK(last("left", greatest - 5, greatest) == greatest - 1);
+        CHECK(last("again", greatest - 1, greatest) == 2);
+        arm(budget, 1000);
+        CHECK(lookup<int(int, int, int)>(*jit, "found")(greatest - 9, greatest, greatest) == greatest);
+        CHECK(budget.stopped == 0);
+    }
+}
+
+TEST_CASE("an index is worked out in 64 bits where it is written with + - and *, and wraps where an int holds it",
+          "[budget]")
+{
+    // 1431655766 * 3 is 2^32 + 2: an int that takes it is 2, and an element 2^32 + 2 on would be 16 GB past the table.
+    for (int level = 0; level <= 3; ++level)
+    {
+        INFO("-O" << level);
+        std::string errors;
+        auto jit = compileAt("int times(const int* t, int a, int b) { int h = a; return t[h *= b]; }\n"
+                             "int product(const int* t, int a, int b) { int h = 0; return t[h = a * b]; }\n"
+                             "int inside(const int* t, int a, int b) { int h = a; return t[(h *= b) + 1 - -h]; }\n"
+                             "int from(const int* t, int a, int b) { int h = a; return *(t + (h *= b)); }\n"
+                             "int held(const int* t, int a, int b) { const int h = a * b; return t[h]; }\n"
+                             "int next(const int* t, int a, int b) { int h = a * b; return t[++h]; }\n"
+                             "bool after(const int* t, int a, int b) { return t + a * b > t + (a + b); }\n",
+                             level, true, &errors);
+        INFO(errors);
+        REQUIRE(jit);
+        const std::array<int, 8> t{0, 10, 20, 30, 40, 50, 60, 70};
+        const auto at = [&](const char* name) {
+            return lookup<int(const int*, int, int)>(*jit, name)(t.data(), 1431655766, 3);
+        };
+        CHECK(at("times") == 20);
+        CHECK(at("product") == 20);
+        CHECK(at("inside") == 50);
+        CHECK(at("from") == 20);
+        CHECK(at("held") == 20);
+        CHECK(at("next") == 30);
+        CHECK(lookup<bool(const int*, int, int)>(*jit, "after")(t.data(), 1431655766, 3));
+    }
+}
+
+TEST_CASE("a pointer that steps past its end is counted as it runs", "[budget]")
+{
+    // The optimiser may take a pointer to stay in its array, so that `q != p` is met; the budget may not, or it would
+    // charge the loop that count once and let it run for ever. The body keeps the optimiser from working out what the
+    // loop leaves, and so from making a loop of its own, one with that count, of it.
+    for (int level = 0; level <= 3; ++level)
+    {
+        INFO("-O" << level);
+        auto jit = compileAt("float down(const float* p, int n)\n"
+                             "{\n"
+                             "    float s = 0;\n"
+                             "    for (const float* q = p + n; q != p; q -= 2)\n"
+                             "        s = sinf(s) + 1;\n"
+                             "    return s;\n"
+                             "}\n"
+                             "float up(const float* p, int n)\n"
+                             "{\n"
+                             "    float s = 0;\n"
+                             "    for (int k = 0; k < 2; ++k)\n"
+                             "        for (const float* q = p; q != p + n; q += 2)\n"
+                             "            s = sinf(s) + 1;\n"
+                             "    return s;\n"
+                             "}\n"
+                             "float sum(const float* p, const float* end)\n"
+                             "{\n"
+                             "    float s = 0;\n"
+                             "    for (; p != end; ++p)\n"
+                             "        s = s * 0.5f + *p;\n"
+                             "    return s;\n"
+                             "}\n",
+                             level);
+        REQUIRE(jit);
+        fminus_rt_loop_budget_state& budget = budgetOf(*jit);
+        const std::array<float, 8> x{1, 1, 1, 1, 1, 1, 1, 1};
+        for (const char* name : {"down", "up"})
+        {
+            INFO(name);
+            auto* loop = lookup<float(const float*, int)>(*jit, name);
+            arm(budget, 100'000);
+            CHECK(loop(x.data(), 4) > 1.0f);
+            CHECK(budget.stopped == 0);
+            arm(budget, 100'000);
+            CHECK(loop(x.data(), 7) == 0.0f);   // 7, 5, 3, 1, -1, ...: never p
+            CHECK(budget.stopped == 1);
+            CHECK(budget.left == -1);
+        }
+        arm(budget, 1'000'000);
+        CHECK(lookup<float(const float*, const float*)>(*jit, "sum")(x.data(), x.data() + 8) == 1.9921875f);
+        CHECK(budget.stopped == 0);
+    }
+}
+
 TEST_CASE("the budget is unlimited until the host sets it, and what is left carries over", "[budget]")
 {
     auto jit = compileAt("int halvings(float x)\n"
@@ -210,6 +431,33 @@ TEST_CASE("a loop with a count is charged it before it starts: it runs whole or 
         CHECK(budget.stopped == 1);
         CHECK(budget.left == -1);
         CHECK(std::all_of(out.begin(), out.end(), [](float x) { return x == 0.0f; }));
+    }
+}
+
+TEST_CASE("a loop that steps by more than one vectorises under the budget, though an int wraps", "[budget]")
+{
+    // Two samples a step, 512 steps: a vectorised loop branches back once a vector of samples.
+    for (int level = 1; level <= 3; ++level)
+    {
+        INFO("-O" << level);
+        auto jit = compileAt("void fill(float* restrict out, int n)\n"
+                             "{\n"
+                             "    for (int i = 0; i < n; i += 2)\n"
+                             "    {\n"
+                             "        out[i] = (float)i + 1.0f;\n"
+                             "        out[i + 1] = (float)i + 2.0f;\n"
+                             "    }\n"
+                             "}\n",
+                             level);
+        REQUIRE(jit);
+        fminus_rt_loop_budget_state& budget = budgetOf(*jit);
+        std::vector<float> out(1024, 0.0f);
+        arm(budget, 1'000'000);
+        lookup<void(float*, int)>(*jit, "fill")(out.data(), 1024);
+        CHECK(budget.stopped == 0);
+        CHECK(1'000'000 - budget.left < 256);
+        for (std::size_t i = 0; i < out.size(); ++i)
+            REQUIRE(out[i] == static_cast<float>(i) + 1.0f);
     }
 }
 

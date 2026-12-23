@@ -47,6 +47,7 @@ namespace fminus::ir
             , targetTriple_(options.targetTriple)
             , threads_(options.threads)
             , boundsCheck_(options.boundsCheck)
+            , wraps_(options.loopBudget || options.boundsCheck)
         {
         }
 

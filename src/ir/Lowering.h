@@ -492,12 +492,15 @@ namespace fminus::ir::detail
         // type it would likely have had, and a conversion a poison of its target's type, so the first error is the
         // only one, as clang reports it. Its type is no test for this: the stand-in for an undeclared name is a float,
         // which most operators take.
+        //
+        // `written` is the expression it is the value of, as lower() gives it, for an index (widened(), Memory.cpp).
         struct Value
         {
             llvm::Value* ir = nullptr;
             ast::Type type = ast::Type::Float;
             const Extent* extent = nullptr;
             bool failed = false;
+            const ast::Expr* written = nullptr;
         };
 
         // A variable in scope: where it is (its stack slot; in a parallel region, the region's own slot for a copy of
@@ -774,6 +777,8 @@ namespace fminus::ir::detail
         unsigned lanes(ast::Type type) const;
         llvm::Type* typeOf(ast::Type type);
         llvm::Value* convert(Value value, ast::Type type, SourceLocation location, Use use);
+        llvm::Value* widened(SourceLocation location, const Value& index, const char* name);
+        llvm::Value* widened(llvm::Value* value, const ast::Expr* written, const char* name);
         llvm::Value* convertPointer(Value value, ast::Type type, SourceLocation location, Use use);
         llvm::Type* valueTypeOf(ast::Type type);
         void incompatible(SourceLocation location, Use use, ast::Type from, ast::Type to);
@@ -1100,6 +1105,7 @@ namespace fminus::ir::detail
         const ast::Function* function_ = nullptr;                          // the function being lowered
         const ast::Function topLevel_{};   // what function_ is while a top-level constant's initialiser is lowered
         std::vector<Breakable> breakables_;                                // the loops and switches around
+        std::size_t returns_ = 0;                                          // the return statements lowered so far
         std::vector<Switch> switches_;                                     // the switches around, inner last
         std::vector<DeferScope> deferScopes_;   // the function's blocks being lowered, inner last (Statements.cpp)
         // The defer statements whose deferred statement was lowered once: it reported its errors then, and each later
@@ -1127,6 +1133,16 @@ namespace fminus::ir::detail
         std::unordered_map<std::string, unsigned> regionCount_;            // each function's regions so far
         std::optional<std::unordered_map<std::string, bool>> changes_;     // whether each method changes its module
         bool boundsCheck_;                                                 // whether accesses are checked (Bounds.cpp)
+        // Whether an int that overflows in + - or * wraps, as two's complement does on every machine: in a program
+        // compiled with the loop budget (opt/LoopBudget.h) or bounds checks (opt/BoundsCheck.h), which hold only for
+        // what the machine code computes. The budget's counts are ScalarEvolution's, which under nsw takes a loop that
+        // steps past its end, `for (int i = 7; i != 0; i -= 2)`, to end about where it passes it, and the budget would
+        // charge it that once, however long it ran. And under nsw the sum of two ints from 0 up is never below 0: in
+        // `const int at = i + k; if (at < 8) return t[at];` the check would go, and an index past the greatest int
+        // with it. Two things keep what nsw gives the optimiser of most loops: an index written with + - and * is
+        // worked out in 64 bits (widened(), Memory.cpp), and a for that counts up by a constant ends before its step
+        // would wrap (Statements.cpp, endBeforeItWraps). With neither option an overflow is undefined, as C's is.
+        bool wraps_;
         // Whether the arithmetic the next lower() is part of has a double, as the arithmetic around it says: its floating
         // constants are then doubles (Expressions.cpp, lowerAs). None at the top of an arithmetic.
         std::optional<bool> doubleArithmetic_;

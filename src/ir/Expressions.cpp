@@ -81,7 +81,7 @@ namespace fminus::ir::detail
                     {
                         llvm::Value* value = convert(operand, type, expr.location, Use::Initializing);
                         if (type == ast::Type::Int)
-                            return Value{builder_.CreateNSWNeg(value), type};   // 0 - x, as clang's
+                            return Value{builder_.CreateNeg(value, "", !wraps_), type};   // 0 - x, as clang's
                         return Value{builder_.CreateFNeg(value), type};
                     }
                     case ast::UnaryOp::Plus:
@@ -149,6 +149,7 @@ namespace fminus::ir::detail
             },
             expr.node);
         value.failed = value.failed || diagnostics_.errors().size() != reported;
+        value.written = &expr;
         return value;
     }
 
@@ -363,13 +364,14 @@ namespace fminus::ir::detail
     }
 
     // The operator's instruction in `type`. For int, C's: + - * carry nsw, as clang's do, since signed overflow is
-    // undefined (it is what lets LLVM widen a loop counter to 64 bits); / and % truncate toward zero, and dividing by
-    // 0 is undefined; the comparisons are signed. & | ^ are and, or and xor. A shift is defined for every operand, as
-    // OpenCL C defines it (where C leaves a count below 0 or from 32 on, and a left shift of a negative value or into
-    // the sign, undefined, and which LLVM would make poison): the count is its low five bits (n & 31, clang's
-    // shl.mask, which the shift instructions of arm64 and x86-64 apply themselves, so it costs nothing on a scalar),
-    // << is a shl without nsw or nuw, the bits shifted out lost, and >> is an ashr, the sign shifted in, as clang's
-    // is (C makes a negative value's implementation-defined). For floats and float vectors, IEEE's.
+    // undefined (it is what lets LLVM widen a loop counter to 64 bits), but not under the loop budget or bounds checks,
+    // where an int wraps (wraps_, Lowering.h); / and % truncate toward zero, and dividing by 0 is undefined; the
+    // comparisons are signed. & | ^ are and, or and xor. A shift is defined for every operand, as OpenCL C defines it
+    // (where C leaves a count below 0 or from 32 on, and a left shift of a negative value or into the sign, undefined,
+    // and which LLVM would make poison): the count is its low five bits (n & 31, clang's shl.mask, which the shift
+    // instructions of arm64 and x86-64 apply themselves, so it costs nothing on a scalar), << is a shl without nsw or
+    // nuw, the bits shifted out lost, and >> is an ashr, the sign shifted in, as clang's is (C makes a negative value's
+    // implementation-defined). For floats and float vectors, IEEE's.
     llvm::Value* Lowering::arithmetic(ast::BinaryOp op, ast::Type type, llvm::Value* lhs, llvm::Value* rhs)
     {
         if (type == ast::Type::Int)
@@ -377,11 +379,11 @@ namespace fminus::ir::detail
             switch (op)
             {
             case ast::BinaryOp::Add:
-                return builder_.CreateNSWAdd(lhs, rhs);
+                return builder_.CreateAdd(lhs, rhs, "", false, !wraps_);
             case ast::BinaryOp::Subtract:
-                return builder_.CreateNSWSub(lhs, rhs);
+                return builder_.CreateSub(lhs, rhs, "", false, !wraps_);
             case ast::BinaryOp::Multiply:
-                return builder_.CreateNSWMul(lhs, rhs);
+                return builder_.CreateMul(lhs, rhs, "", false, !wraps_);
             case ast::BinaryOp::Divide:
                 return builder_.CreateSDiv(lhs, rhs);
             case ast::BinaryOp::Remainder:

@@ -373,9 +373,15 @@ Where FMinus differs from C, it is on purpose:
   below 0 or from 32 on undefined, and a left shift of a negative value or into the sign; a negative value's right
   shift is implementation-defined (clang's is arithmetic, as FMinus's). So a program means the same on every machine,
   which LLVM could not promise of a shift it may take for poison, and a scalar shift costs nothing for it (the shift
-  instructions of arm64 and x86-64 take the count's low five bits themselves). `&`, `|`, `^` and `~` are C's; `+`,
-  `-` and `*` on `int` still overflow as C's do, undefined. With no `unsigned`, a logical shift right is an arithmetic
-  one and a mask: `(x >> 17) & 0x7FFF` ([extending.md](extending.md), recipe 25).
+  instructions of arm64 and x86-64 take the count's low five bits themselves). `&`, `|`, `^` and `~` are C's. With no
+  `unsigned`, a logical shift right is an arithmetic one and a mask: `(x >> 17) & 0x7FFF`
+  ([extending.md](extending.md), recipe 25).
+- **An `int` that overflows in `+`, `-` or `*` is undefined, as in C**, but in a program compiled with the loop budget
+  or bounds checks, where it wraps, as two's complement does (`-fwrapv`, to clang): what those options promise must hold
+  for what the machine computes ([extending.md](extending.md), recipes 29 and 30). But the `+`, `-` and `*` an index is
+  written with, `a[i + k]`, are worked out in 64 bits there, and do not wrap (one that an `int` holds first, `const int
+  at = i + k; a[at]`, is what the `int` wrapped to, so a test of `at` holds for its element); and a `for` that counts its
+  own `int` up by a constant, `i < n; i += 2`, ends before its step would pass the greatest `int`.
 - **A function may be called before its definition** without a prototype, because the compiler declares every
   function first. A prototype with no definition declares an external C function, as in C: the JIT resolves it in
   the process (`float atanf(float x);` calls libm's), and the linker resolves it in an executable. On Apple systems,
@@ -424,13 +430,13 @@ expression and which runs for ever without effects is undefined, so LLVM may del
 unused, while `while (1)` and `for (;;)` may run for ever. A function as a whole is not assumed to make progress, as a
 C++ one is. A host that would rather a loop did not run for ever compiles with a loop budget
 (`Program::Options::loopBudget`, `fminus --loop-budget n`), a limit on what a call takes; no loop is then assumed to
-end, so one that never does is stopped, whatever its condition.
+end, so one that never does is stopped, whatever its condition, and an `int` wraps (above).
 
 An index outside its array is undefined, as in C. A host that would rather it stopped the call compiles with bounds
 checks (`Program::Options::boundsCheck`, `fminus --bounds-check`), for a development build: every access whose array
 the compiler sees (`a[i]`, `m.taps[i]`, `voices[v]`, `a + i`) is checked against the array's extent, and a call whose
-check fails returns early, with where it failed recorded for the host. No change to the language either: a program
-within its arrays computes the same with the checks and without.
+check fails returns early, with where it failed recorded for the host. No change to the language but that an `int`
+wraps (above): a program within its arrays computes the same with the checks and without.
 
 ## Programs that are also C
 
