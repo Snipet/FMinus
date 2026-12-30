@@ -1,6 +1,12 @@
 // int: C's integer arithmetic, as clang -O0 writes it (+ - * carry nsw; / and % are sdiv and srem), its conversions to
-// and from float, and the usual arithmetic conversions. --run passes and prints ints.
+// and from float, and the usual arithmetic conversions; but for what C leaves undefined and FMinus defines, a division
+// by 0 or of the least int by -1 (selects around the instruction) and a float out of an int's range
+// (llvm.fptosi.sat on arm64, selects elsewhere). With the loop budget or bounds checks an int wraps: no nsw. --run
+// passes and prints ints.
 // RUN: fminus %s -O0 | FileCheck %s
+// RUN: fminus %s -O0 --loop-budget 0 | FileCheck %s --check-prefix=WRAPS
+// RUN: fminus %s -O0 --bounds-check | FileCheck %s --check-prefix=WRAPS
+// RUN: fminus %s --run mix 5 0 | FileCheck %s --check-prefix=ZERO
 // RUN: fminus %s --run floors 2.5 | FileCheck %s --check-prefix=RESULT
 // RUN: fminus %s --run mix 1 2 | FileCheck %s --check-prefix=MIX
 // RUN: not fminus %s --run mix 1.5 2 2>&1 | FileCheck %s --check-prefix=PARAM
@@ -15,6 +21,34 @@ float scale(int i, float x)
     return i * x + (float)i / 3;
 }
 
+float element(const float* p, int i, int k)
+{
+    return p[i + 2 * k];
+}
+
+float held(const float* p, int i, int k)
+{
+    return p[i *= k];
+}
+
+int evens(int n)
+{
+    int k = 0;
+    for (int i = 0; i < n; i += 2)
+        k = i;
+    return k;
+}
+
+int half(int a)
+{
+    return a / 2;
+}
+
+int whole(double x)
+{
+    return (int)x;
+}
+
 int floors(float x)
 {
     int n = 0;
@@ -27,15 +61,26 @@ int floors(float x)
 // CHECK:         sub nsw i32 0, {{%.*}}
 // CHECK:         mul nsw i32 {{%.*}}, 2
 // CHECK:         add nsw i32
-// CHECK:         sdiv i32
+// CHECK:         %div.by = select i1 %div.either, i32 1, i32 [[B:%.*]]
+// CHECK:         %div.product = mul i32 [[A:%.*]], [[B]]
+// CHECK:         sdiv i32 [[A]], %div.by
+// CHECK:         %div = select i1 %div.either, i32 %div.product, i32
 // CHECK:         sub nsw i32
 // CHECK:         srem i32
+// CHECK:         %rem = select i1
 // CHECK:         ret i32
 // CHECK-LABEL: define float @scale(i32 %i, float %x)
 // CHECK:         sitofp i32 {{%.*}} to float
 // CHECK:         fmul float
 // CHECK:         sitofp i32 {{%.*}} to float
 // CHECK:         fdiv float {{%.*}}, 3.000000e+00
+// CHECK-LABEL: define i32 @evens(i32 %n)
+// CHECK-NOT:     smin
+// CHECK-LABEL: define i32 @half(i32 %a)
+// CHECK-NOT:     select
+// CHECK:         sdiv i32 {{%.*}}, 2
+// CHECK-LABEL: define i32 @whole(double %x)
+// CHECK:         %conv = {{call i32 @llvm.fptosi.sat.i32.f64|select i1 %conv.number, i32}}
 // CHECK-LABEL: define i32 @floors(float %x)
 // CHECK:       for.cond:
 // CHECK:         sitofp i32 {{%.*}} to float
@@ -43,6 +88,24 @@ int floors(float x)
 // CHECK:       for.inc:
 // CHECK:         add nsw i32 {{%.*}}, 1
 
+// WRAPS-LABEL: define i32 @mix(
+// WRAPS-NOT:     nsw
+// WRAPS-LABEL: define float @scale(
+// A sum written as an index does not wrap: it is worked out in 64 bits. An int an index stores wraps first.
+// WRAPS-LABEL: define float @element(
+// WRAPS:         [[TWICE:%.*]] = mul i64 2, {{%.*}}
+// WRAPS:         [[AT:%.*]] = add i64 {{%.*}}, [[TWICE]]
+// WRAPS:         getelementptr inbounds float, ptr {{%.*}}, i64 [[AT]]
+// WRAPS-LABEL: define float @held(
+// WRAPS:         [[HELD:%.*]] = mul i32
+// WRAPS:         [[AT:%.*]] = sext i32 [[HELD]] to i64
+// WRAPS:         getelementptr inbounds float, ptr {{%.*}}, i64 [[AT]]
+// A for whose step would pass the greatest int ends before it does.
+// WRAPS-LABEL: define i32 @evens(
+// WRAPS:         %end = call i32 @llvm.smin.i32(i32 {{%.*}}, i32 2147483646)
+// WRAPS:         icmp slt i32 {{%.*}}, %end
+
 // RESULT: 3
 // MIX: 4
+// ZERO: 0
 // PARAM: fminus: --run: '1.5' is not an int

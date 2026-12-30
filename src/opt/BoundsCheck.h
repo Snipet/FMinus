@@ -11,8 +11,10 @@
 // -fsanitize=array-bounds does with -fsanitize-trap: an unsigned comparison of the index against the extent, and on
 // the unlikely side a call of kBoundsStopFunction, which never returns, with the check's number and the index. The
 // optimiser sees a trap: it removes a check it can prove (a loop over the array that stays within it), keeps the
-// others, and moves nothing past one. Its description of the check (BoundsSite, below) goes into the module's named
-// metadata, kBoundsSitesMetadata, in order: check n is its nth operand.
+// others, and moves nothing past one. An int that overflows wraps in a program with the checks (ir/Lowering.h, wraps_),
+// or the optimiser would prove the check of an index past the greatest int, and remove it. A check's description
+// (BoundsSite, below) goes into the module's named metadata, kBoundsSitesMetadata, in order: check n is its nth
+// operand.
 //
 // This pass runs at the end of the pipeline, before the loop budget's (opt/LoopBudget.h), at every level, and makes
 // each trap a return. A failed check records the check's number and the index in the program's record, the symbol

@@ -120,8 +120,10 @@ namespace fminus::ir
         // every call of a function that can call itself again, counts down the program's budget,
         // fminus_rt_loop_budget (runtime/Runtime.h), and a call that runs out returns early with its flag set. The
         // module defines the budget, unlimited until its host sets it, and records the option as the module flag
-        // "fminus.loop-budget", for the pass at the end of the pipeline, wherever the module is optimised. A program
-        // that declares a function of the budget's name is then an error. Off by default: the code is as it was.
+        // "fminus.loop-budget", for the pass at the end of the pipeline, wherever the module is optimised. No loop is
+        // marked to end then, and an int that overflows wraps, so that the pass finds every loop and its true count.
+        // A program that declares a function of the budget's name is then an error. Off by default: the code is as it
+        // was.
         bool loopBudget = false;
 
         // Bounds checks, for development builds (Bounds.cpp, opt/BoundsCheck.h): every access whose array the code
@@ -129,8 +131,9 @@ namespace fminus::ir
         // is checked against the array's extent, and a call whose check fails returns early, with the check recorded
         // in the program's record, fminus_rt_bounds (runtime/Runtime.h). The module defines the record, describes
         // each check in its named metadata "fminus.bounds.sites", and records the option as the module flag
-        // "fminus.bounds-check", for the pass at the end of the pipeline, wherever the module is optimised. A program
-        // that declares a function of the record's name is then an error. Off by default: the code is as it was.
+        // "fminus.bounds-check", for the pass at the end of the pipeline, wherever the module is optimised. An int that
+        // overflows wraps then, so that no check of an index past the greatest int is proved. A program that declares a
+        // function of the record's name is then an error. Off by default: the code is as it was.
         bool boundsCheck = false;
     };
 

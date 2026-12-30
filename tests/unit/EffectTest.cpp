@@ -33,6 +33,42 @@ TEST_CASE("a nonblocking kernel may call math builtins, marked prototypes, and f
     CHECK(out[1] > 0.0f);
 }
 
+TEST_CASE("the check looks into each function once, however many calls reach it", "[codegen][effects]")
+{
+    // Each calls the one before twice: 2^60 paths from the kernel to the first.
+    const auto chain = [](const std::string& first) {
+        std::string source = "float f0(float x) { " + first + " }\n";
+        for (int i = 1; i <= 60; ++i)
+        {
+            const std::string before = "f" + std::to_string(i - 1);
+            source += "float f" + std::to_string(i) + "(float x) { return " + before + "(x) + " + before
+                      + "(x + 1); }\n";
+        }
+        return source + "void process(float* p) [[clang::nonblocking]] { p[0] = f60(p[0]); }\n";
+    };
+    std::string errors;
+    CHECK(compile(chain("return x;"), &errors) != nullptr);
+    CHECK(errors.empty());
+    const std::string refused = errorsOf(chain("float* p = calloc(4, 4); return p[0] + x;"));
+    CHECK(refused.starts_with("test.fm:62:56: error: function with 'nonblocking' attribute must not call "
+                              "non-'nonblocking' function 'f60'\n"));
+    CHECK(refused.ends_with("test.fm:1:32: note: function cannot be inferred 'nonblocking' because it calls "
+                            "non-'nonblocking' function 'calloc'\n"));
+    // each call that breaks the effect is an error of its own, whatever the calls before it reached
+    const std::string each = errorsOf("float bad(float x) { float* p = calloc(4, 4); return p[0] + x; }\n"
+                                      "float fine(float x) { return x; }\n"
+                                      "float mid(float x) { return fine(x) + bad(x); }\n"
+                                      "void process(float* p) [[clang::nonblocking]]\n"
+                                      "{\n"
+                                      "    p[0] = mid(p[0]);\n"
+                                      "    p[1] = fine(p[1]);\n"
+                                      "    p[2] = bad(p[2]) + mid(p[2]);\n"
+                                      "}\n");
+    for (const char* call : {"test.fm:6:12: error: ", "test.fm:8:12: error: ", "test.fm:8:24: error: "})
+        CHECK(each.find(call) != std::string::npos);
+    CHECK(each.find("test.fm:7:") == std::string::npos);
+}
+
 TEST_CASE("effect errors name the call, and notes follow it down, as clang's do", "[codegen][effects]")
 {
     CHECK(errorsOf("float ext(float x);\n"
