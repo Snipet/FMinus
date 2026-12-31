@@ -134,7 +134,9 @@ build-dev/bin/fminus prog.fm --bounds-check -o prog          # main's arrays' in
 
 With `--loop-budget n` the program counts its loops against a budget (extending.md, recipe 29), and the entry sets it
 to n before it calls `main`: a `main` that runs past it returns early, and the executable says so on stderr (`'main'
-ran past its loop budget of 1000000 and returned early`) and exits with 3 instead of printing a result.
+ran past its loop budget of 1000000 and returned early`) and exits with 3 instead of printing a result. A `main` that
+would run out of stack, in a recursion that never ends or for a local array larger than the stack, returns early too,
+with the same status (`'main' ran out of stack and returned early`).
 
 With `--bounds-check` each access whose array the compiler sees is checked against the array's extent (extending.md,
 recipe 30): when one fails, `main` returns early, before the access, and the executable says where on stderr
@@ -358,7 +360,7 @@ executable starts in, which reads the arguments as their types say and prints th
 ```bash
 fminus note.fm -o note                                      # then ./note 69 (--emit exe says the same)
 fminus note.fm --entry                                      # the IR with that C main (-S and -c too)
-fminus osc.fm --loop-budget 1000000 -o osc                  # main stops past the budget, and exits with 3
+fminus osc.fm --loop-budget 1000000 -o osc                  # main stops past the budget or out of stack, and exits with 3
 fminus taps.fm --bounds-check -o taps                       # main stops at a failed check, and exits with 4
 ```
 

@@ -2,7 +2,8 @@
 // (C++17, FMinus::FMinus alone): the host sets the budget before each call (setLoopBudget), and a process() that would
 // never end returns early, with loopBudgetExceeded() set, on the calling thread, in a parallel region's threads, and from
 // an entry point that flushes subnormals, which hands the host's floating-point mode back as it was; -1 is left after a
-// stop, and a negative budget is -1. Within its budget a call computes what it would without it, bit for bit; a program
+// stop, and a negative budget is -1; and a call that would run out of its thread's stack stops as well, with
+// stackExceeded() set too. Within its budget a call computes what it would without it, bit for bit; a program
 // compiled without it reads and writes a budget nothing counts down.
 #include "fminus/FMinus.h"
 
@@ -325,6 +326,94 @@ TEST_CASE("Options::loopBudget: an entry point that flushes hands the host's mod
     CHECK(after == host);
 }
 #endif
+
+TEST_CASE("Options::loopBudget: a call that would run out of stack returns early, and the host is told which it was",
+          "[library][budget][stack]")
+{
+    // Through every path a host calls: a method, an entry point that flushes, a parallel region's threads.
+    const char* const source = "module Tree\n"
+                               "{\n"
+                               "    float leaf;\n"
+                               "    float climb(int n) { return n <= 0 ? leaf : 1 + 0.5f * this->climb(n - 1); }\n"
+                               "    void process(float* restrict out, int n, int depth) [[clang::nonblocking]]\n"
+                               "    {\n"
+                               "        for (int i = 0; i < n; ++i)\n"
+                               "            out[i] = climb(depth);\n"
+                               "    }\n"
+                               "    void spread(float* restrict out, int n, int depth) [[clang::nonblocking]]\n"
+                               "    {\n"
+                               "        parallel for (int i = 0; i < n; ++i)\n"
+                               "            out[i] = climb(depth + i);\n"
+                               "    }\n"
+                               "};\n"
+                               "float huge(int n) { float a[100000000]; a[n] = (float)n; return a[n] + a[n / 2]; }\n"
+                               "float spin(float x) { while (x > 0) x = x * 1.0f; return x; }\n";
+    std::string errors;
+    fminus::Program::Options options;
+    options.loopBudget = true;
+#if defined(__aarch64__) || defined(__x86_64__)
+    options.denormals = fminus::Program::Denormals::Flush;
+#endif
+    auto program = fminus::Program::compile(source, errors, options);
+    INFO(errors);
+    REQUIRE(program);
+    auto* huge = program->function<float(int)>("huge", errors);
+    auto* spin = program->function<float(float)>("spin", errors);
+    REQUIRE(huge != nullptr);
+    REQUIRE(spin != nullptr);
+    CHECK_FALSE(program->stackExceeded());
+    Instance instance(*program->module("Tree"));
+    std::vector<float> out(8, -1.0f);
+    constexpr std::int64_t kPlenty = std::int64_t{1} << 60;
+    constexpr int kEndless = 1'000'000'000;
+
+    for (const char* name : {"Tree::process", "Tree::spread"})
+    {
+        INFO(name);
+        auto* process = program->function<void(void*, float*, int, int)>(name, errors);
+        REQUIRE(process != nullptr);
+        program->setLoopBudget(kPlenty);
+        process(instance.memory, out.data(), 8, 100);
+        CHECK_FALSE(program->loopBudgetExceeded());
+        CHECK_FALSE(program->stackExceeded());
+        CHECK(out[7] == 2.0f);
+
+        program->setLoopBudget(kPlenty);
+        process(instance.memory, out.data(), 8, kEndless);
+        CHECK(program->loopBudgetExceeded());   // a host that knows only the budget is told that the call stopped
+        CHECK(program->stackExceeded());
+        CHECK(program->loopBudgetLeft() == -1);
+    }
+
+    program->setLoopBudget(kPlenty);
+    CHECK(huge(3) == 0.0f);
+    CHECK(program->stackExceeded());
+
+    // The calls that follow without setLoopBudget stop at their first check, for want of a budget, and leave what
+    // stopped the first: a host may set one budget for several calls, and ask after the last.
+    CHECK(spin(1.0f) == 0.0f);
+    CHECK(program->stackExceeded());
+    program->function<void(void*, float*, int, int)>("Tree::spread", errors)(instance.memory, out.data(), 8, 5);
+    CHECK(program->stackExceeded());
+    CHECK(program->loopBudgetLeft() == -1);
+
+    program->setLoopBudget(1000);   // and the budget's own stop is not the stack's
+    CHECK_FALSE(program->stackExceeded());
+    CHECK(spin(1.0f) == 0.0f);
+    CHECK(program->loopBudgetExceeded());
+    CHECK_FALSE(program->stackExceeded());
+
+    // Without setLoopBudget at all, the budget is unlimited and the stack is not.
+    auto fresh = fminus::Program::compile(source, errors, options);
+    REQUIRE(fresh);
+    CHECK(fresh->function<float(int)>("huge", errors)(3) == 0.0f);
+    CHECK(fresh->stackExceeded());
+
+    options.loopBudget = false;   // and without the option neither is watched
+    auto without = fminus::Program::compile(source, errors, options);
+    REQUIRE(without);
+    CHECK_FALSE(without->stackExceeded());
+}
 
 TEST_CASE("Options::loopBudget: the optimised IR shows the checks", "[library][budget][ir]")
 {

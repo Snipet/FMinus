@@ -242,6 +242,7 @@ namespace
 #elif defined(__linux__)
         pthread_setname_np(pthread_self(), "fminus parallel");
 #endif
+        fminus::runtime::prepareStackOfPoolThread();
         auto until = std::chrono::steady_clock::now() + kSpinBeforeSleeping;
         for (;;)
         {

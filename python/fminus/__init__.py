@@ -145,7 +145,7 @@ def compile(
     keep_ir          which LLVM IR to keep as text: "none", "lowered", "optimised" or "both" (Program.lowered_ir,
                      Program.optimised_ir)
     loop_budget      count loops against a budget (Program.set_loop_budget): a call that runs out returns early,
-                     and raises LoopBudgetError
+                     and raises LoopBudgetError, as one does that would run out of stack
     bounds_check     check each access against its array: one outside stops the call, and raises BoundsError
     """
     file_name = _os.fspath(file_name)

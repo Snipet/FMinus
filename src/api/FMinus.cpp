@@ -11,6 +11,7 @@
 #include "jit/Jit.h"
 #include "opt/BoundsCheck.h"
 #include "opt/LoopBudget.h"
+#include "opt/StackGuard.h"
 #include "runtime/Runtime.h"
 #include "support/HostTarget.h"
 #if FMINUS_HAS_WEB
@@ -398,7 +399,7 @@ namespace fminus
         std::string optimisedIr;
         std::string warnings;      // as Diagnostics::format() prints them, or empty
         // The program's loop budget (Options::loopBudget), in the JIT's memory; without the option, one nothing reads.
-        fminus_rt_loop_budget_state unbudgeted{std::numeric_limits<std::int64_t>::max(), 0};
+        fminus_rt_loop_budget_state unbudgeted{std::numeric_limits<std::int64_t>::max(), 0, runtime::kNoStackWindow};
         fminus_rt_loop_budget_state* budget = &unbudgeted;
         // Its bounds checks' record (Options::boundsCheck), in the JIT's memory, and what each check's number means;
         // without the option, a record nothing writes, and no checks.
@@ -939,9 +940,12 @@ namespace fminus
 
     // The program's own accesses are relaxed (monotonic) atomics too (opt/LoopBudget.h). The flag is cleared first:
     // a call that starts after both stores sees both. `left` is never below -1, which keeps the program's counts from
-    // wrapping (opt/LoopBudget.cpp): any negative budget is -1, a call that stops at its first check.
+    // wrapping (opt/LoopBudget.cpp): any negative budget is -1, a call that stops at its first check. The stack's
+    // window is this thread's, about this frame, which the call the host makes next stands beside (opt/StackGuard.h).
     void Program::setLoopBudget(std::int64_t backEdges) noexcept
     {
+        std::atomic_ref(impl_->budget->stack)
+            .store(runtime::stackWindowBelow(__builtin_frame_address(0)), std::memory_order_relaxed);
         std::atomic_ref(impl_->budget->stopped).store(0, std::memory_order_relaxed);
         std::atomic_ref(impl_->budget->left).store(std::max<std::int64_t>(backEdges, -1), std::memory_order_relaxed);
     }
@@ -954,6 +958,11 @@ namespace fminus
     bool Program::loopBudgetExceeded() const noexcept
     {
         return std::atomic_ref(impl_->budget->stopped).load(std::memory_order_relaxed) != 0;
+    }
+
+    bool Program::stackExceeded() const noexcept
+    {
+        return std::atomic_ref(impl_->budget->stopped).load(std::memory_order_relaxed) == runtime::kStoppedByStack;
     }
 
     // The program's own accesses of the record are relaxed (monotonic) atomics too (opt/BoundsCheck.h): the site's a
@@ -1125,6 +1134,8 @@ namespace fminus
         result.violation = boundsViolation();
         if (result.violation)
             result.status = Status::OutOfBounds;
+        else if (stackExceeded())
+            result.status = Status::OutOfStack;
         else if (loopBudgetExceeded())
             result.status = Status::OutOfBudget;
         return result;
@@ -1138,6 +1149,8 @@ namespace fminus
             return quoted(function_->name) + " stopped" + (violation ? ": " + violation->message() : std::string());
         if (status == Status::OutOfBudget)
             return quoted(function_->name) + " ran past its loop budget and returned early";
+        if (status == Status::OutOfStack)
+            return quoted(function_->name) + " ran out of stack and returned early";
         return error;
     }
 
@@ -1177,6 +1190,8 @@ namespace fminus
         //   f                f's code; under Denormals::Flush, an entry point's around f.body (`entries`)
         //   f.body           the entry point f's body (ir/Denormals.cpp)
         //   f.parallel.n     a parallel region of f (ir/Parallel.cpp), and f.parallel.n.parallel.m one inside it
+        //   g.stack          the body of g, any of these three, whose frame is large: g checks the stack and calls it
+        //                    (opt/StackGuard.h, with the loop budget)
         //   fminus.call.f    f's thunk (jit/Call.h)
         //   anything else    FMinus's own: fminus.large.sin (opt/MathKernels.cpp)
         // `defines` says whether the program defines a function of a name.
@@ -1190,7 +1205,7 @@ namespace fminus
             const std::string_view rest = dot == std::string_view::npos ? std::string_view() : symbol.substr(dot);
             if (defines(stem) && rest.empty())
                 return {entries.contains(stem) ? Code::EntryPoint : Code::Function, std::string(stem)};
-            if (defines(stem) && rest == ".body")
+            if (defines(stem) && (rest == ".body" || rest == ".stack" || rest == ".body.stack"))
                 return {Code::Function, std::string(stem)};
             if (defines(stem) && rest.starts_with(".parallel."))
                 return {Code::Parallel, std::string(stem)};
@@ -1216,11 +1231,14 @@ namespace fminus
             const auto found = impl_->callables.find(name);
             return found != impl_->callables.end() && found->second.defined;
         };
-        std::set<std::string, std::less<>> entries;   // the entry points whose body is code of its own (f.body)
+        std::set<std::string, std::less<>> entries;   // those whose body is code of its own (f.body, f.stack)
         for (const jit::Jit::Code& function : code)
         {
-            if (function.name.ends_with(".body"))
-                entries.emplace(function.name.substr(0, function.name.size() - 5));
+            for (const std::string_view suffix : {std::string_view(".body"), std::string_view(opt::kStackBodySuffix)})
+            {
+                if (function.name.ends_with(suffix))
+                    entries.emplace(function.name.substr(0, function.name.size() - suffix.size()));
+            }
         }
         std::vector<CodeRange> ranges;
         ranges.reserve(code.size());

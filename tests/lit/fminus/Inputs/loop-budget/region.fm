@@ -43,3 +43,4 @@ float halve(float x)
 // REGION-NEXT:    ret void
 // REGION:       budget.stop:
 // REGION-NEXT:    store atomic i64 -1, ptr @fminus_rt_loop_budget monotonic, align 8
+// REGION-NEXT:    atomicrmw max ptr getelementptr inbounds ({ i64, i32, i64 }, ptr @fminus_rt_loop_budget, i32 0, i32 1), i32 1 monotonic, align 4

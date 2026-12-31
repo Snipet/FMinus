@@ -1,6 +1,8 @@
 // src/opt/LongChains.cpp
 #include "opt/LongChains.h"
 
+#include "opt/StackGuard.h"   // kStackBodySuffix
+
 #include <llvm/ADT/Any.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/PostOrderIterator.h>
@@ -104,34 +106,31 @@ namespace fminus::opt
 
     char TooMuchStack::ID = 0;
 
-    namespace
+    // Of the arrays an inlined callee or a knob's copy brought, whose lifetimes are marked, the optimised code needs
+    // one at a time, more or less, so only the largest counts: -O0's code gives each a place of its own, which is the
+    // size that kMostFrame is there for.
+    std::uint64_t mostFrame(const llvm::Function& function)
     {
-        // What `function`'s arrays take of its frame, in bytes. Of those an inlined callee or a knob's copy brought,
-        // whose lifetimes are marked, the optimised code needs one at a time, more or less, so only the largest counts:
-        // -O0's code gives each a place of its own, which is the size that kMostFrame is there for.
-        std::uint64_t arraysOf(const llvm::Function& function)
+        std::uint64_t always = 0;
+        std::uint64_t marked = 0;
+        for (const llvm::Instruction& instruction : function.getEntryBlock())
         {
-            std::uint64_t always = 0;
-            std::uint64_t marked = 0;
-            for (const llvm::Instruction& instruction : function.getEntryBlock())
-            {
-                const auto* array = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
-                if (array == nullptr)
-                    continue;
-                const auto size = array->getAllocationSize(function.getDataLayout());
-                if (!size || size->isScalable())
-                    continue;
-                if (llvm::any_of(array->users(), [](const llvm::User* user) {
-                        const auto* use = llvm::dyn_cast<llvm::Instruction>(user);
-                        return use != nullptr && use->isLifetimeStartOrEnd();
-                    }))
-                    marked = std::max<std::uint64_t>(marked, size->getFixedValue());
-                else
-                    always += size->getFixedValue();
-            }
-            return always + marked;
+            const auto* array = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+            if (array == nullptr)
+                continue;
+            const auto size = array->getAllocationSize(function.getDataLayout());
+            if (!size || size->isScalable())
+                continue;
+            if (llvm::any_of(array->users(), [](const llvm::User* user) {
+                    const auto* use = llvm::dyn_cast<llvm::Instruction>(user);
+                    return use != nullptr && use->isLifetimeStartOrEnd();
+                }))
+                marked = std::max<std::uint64_t>(marked, size->getFixedValue());
+            else
+                always += size->getFixedValue();
         }
-    } // namespace
+        return kMostFrame + always + marked;
+    }
 
     // Takes the code generator's word of each frame larger than its function's "warn-stack-size", and hands anything
     // else on.
@@ -147,7 +146,9 @@ namespace fminus::opt
                 return before_ != nullptr && before_->handleDiagnostics(info);
             if (bytes == 0)
             {
-                function = frame->getFunction().getName().str();
+                llvm::StringRef name = frame->getFunction().getName();
+                name.consume_back(kStackBodySuffix);   // a body the stack guard made apart is its function's
+                function = name.str();
                 bytes = frame->getStackSize();
             }
             return true;
@@ -171,7 +172,7 @@ namespace fminus::opt
         for (llvm::Function& function : module)
         {
             if (!function.isDeclaration())
-                function.addFnAttr("warn-stack-size", std::to_string(kMostFrame + arraysOf(function)));
+                function.addFnAttr("warn-stack-size", std::to_string(mostFrame(function)));
         }
         before_ = context_.getDiagnosticHandler();
         auto frames = std::make_unique<Frames>(before_.get());

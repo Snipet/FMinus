@@ -574,7 +574,8 @@ TEST_CASE("call: the loop budget and bounds checks stop a call, which says so", 
                                "{\n"
                                "    const float g[2][3] = {{1, 2, 3}, {4, 5, 6}};\n"
                                "    return g[r][c];\n"
-                               "}\n";
+                               "}\n"
+                               "float dive(int n) { return n <= 0 ? 0 : 1 + 0.5f * dive(n - 1); }\n";
     Program::Options options;
     options.loopBudget = true;
     options.boundsCheck = true;
@@ -606,6 +607,17 @@ TEST_CASE("call: the loop budget and bounds checks stop a call, which says so", 
     CHECK(accumulated.status == Status::OutOfBudget);
     CHECK(accumulated.value.kind == Kind::Double);
     CHECK(accumulated.value.number == 0.0);
+
+    program->setLoopBudget(1'000'000'000'000);   // a recursion the stack stops, not the budget
+    const Program::CallResult deep = program->call("dive", {Value::of(1'000'000'000)});
+    CHECK(deep.status == Status::OutOfStack);
+    CHECK(deep.error.empty());
+    CHECK(deep.message() == "'dive' ran out of stack and returned early");
+    CHECK(deep.value.kind == Kind::Float);
+    CHECK(deep.value.number == 0.0);
+    CHECK(program->stackExceeded());
+    program->setLoopBudget(1000);
+    CHECK(program->call("dive", {Value::of(100)}).value.number == 2.0);
 
     program->setLoopBudget(1000);
     CHECK(program->call("tap", {Value::of(3)}).value.number == 4.0);
