@@ -71,6 +71,11 @@ namespace fminus::frontend
         bool lineStart = true;
         bool started = false;
 
+        // The brackets open, of each kind (Lexer.l's nest()).
+        int parentheses = 0;
+        int squares = 0;
+        int braces = 0;
+
         // Whether the scanner is in a skipped group, where only the conditionals' lines are read.
         bool skipping() const
         {

@@ -430,6 +430,7 @@ namespace fminus::ir::detail
         TooDeep,
         TooManyFields,
         TooLarge,
+        TooLong,
     };
 
     const Builtin* findBuiltin(std::string_view name);   // <math.h>'s float functions, or nullptr
@@ -448,6 +449,20 @@ namespace fminus::ir::detail
     // about twice its size. A local const array over it is a stack slot (Memory.cpp, declareConstArray); a constant of
     // the top level over it is an error (Constants.cpp, defineConstant).
     inline constexpr std::uint64_t kMaxTableBytes = std::uint64_t{1} << 20;
+
+    // The most a type holds, 1 TiB: more than the memory of any machine FMinus runs on, and far from where 64 bits of
+    // size, and a pointer's, wrap. An array past it, or a module at the field that takes it past, is an error (sized,
+    // layOut); unbounded, a module of modules of arrays of 2^30 has a size of 0, and a host that allocates it, nothing.
+    inline constexpr std::uint64_t kMaxTypeBytes = std::uint64_t{1} << 40;
+
+    // The most a function's deferred statements lower to at the exits after each one's first (Statements.cpp): copies
+    // that multiply when a deferred statement has a defer and several exits of its own. So many statements and
+    // expressions, for the memory they take; and so many loops, for LLVM's time, which grows with a function's loops,
+    // and with how they nest, far faster than with its length. A loop counts once for each deferred statement around it
+    // that is a copy, so that copies in copies come to an end sooner (docs/architecture.md, "How deep a program may be",
+    // has the times).
+    inline constexpr std::size_t kMaxDeferNodes = std::size_t{1} << 20;
+    inline constexpr std::size_t kMaxDeferLoops = 2048;
 
     // A loop's branches back to `header`, but not `entry`, marked llvm.loop.mustprogress (Statements.cpp).
     void mustProgress(llvm::BasicBlock* header, const llvm::Instruction* entry);
@@ -1121,6 +1136,14 @@ namespace fminus::ir::detail
         // How many deferred statements around the code being lowered are lowered again: while any is, what the code
         // records for the host (its URLs, routes and files) it recorded the first time, and records nothing.
         unsigned relowering_ = 0;
+        // What the function has lowered again so, and the defer at which it was too much.
+        struct DeferCopies
+        {
+            std::size_t nodes = 0;   // statements, expressions and lvalues' parts (kMaxDeferNodes)
+            std::size_t loops = 0;   // each times its relowering_ (kMaxDeferLoops)
+            std::optional<SourceLocation> tooMany = std::nullopt;
+        };
+        DeferCopies deferCopies_;
         std::unordered_map<std::string, Effect> effects_;                  // each name's, from all its declarations
         std::unordered_map<std::string, std::vector<CallSite>> calls_;     // each definition's calls, in order
         std::unordered_map<const ast::Module*, llvm::StructType*> structs_;   // each module's layout

@@ -75,6 +75,15 @@ namespace
         return Parser::make_HANDLE_TYPE(fminus::ast::Type::handleType(handle), where);
     }
 
+    // One more bracket open, of the kind `open` counts, at `where`: clang's limit and its error. (A closing one takes
+    // it back; one that closes none is the parser's error.)
+    void nest(const fminus::frontend::location& where, int& open)
+    {
+        constexpr int kMost = 256;   // clang's -fbracket-depth
+        if (++open > kMost)
+            throw Parser::syntax_error(where, "bracket nesting level exceeded maximum of " + std::to_string(kMost));
+    }
+
     // The error of a # after a comment that begins its line, where C reads a directive.
     constexpr const char* kCommentBeforeDirective = "a comment before a directive's '#' is not supported: a directive "
                                                     "begins its line, after spaces only";
@@ -275,12 +284,12 @@ IDENTIFIER  [A-Za-z_][A-Za-z0-9_]*
 "/"                         { return Parser::make_SLASH(yyextra->where); }
 "%"                        { return Parser::make_PERCENT(yyextra->where); }
 "="                         { return Parser::make_ASSIGN(yyextra->where); }
-"("                         { return Parser::make_LPAREN(yyextra->where); }
-")"                         { return Parser::make_RPAREN(yyextra->where); }
-"["                         { return Parser::make_LBRACKET(yyextra->where); }
-"]"                         { return Parser::make_RBRACKET(yyextra->where); }
-"{"                         { return Parser::make_LBRACE(yyextra->where); }
-"}"                         { return Parser::make_RBRACE(yyextra->where); }
+"("                         { nest(yyextra->where, yyextra->parentheses); return Parser::make_LPAREN(yyextra->where); }
+")"                         { --yyextra->parentheses; return Parser::make_RPAREN(yyextra->where); }
+"["                         { nest(yyextra->where, yyextra->squares); return Parser::make_LBRACKET(yyextra->where); }
+"]"                         { --yyextra->squares; return Parser::make_RBRACKET(yyextra->where); }
+"{"                         { nest(yyextra->where, yyextra->braces); return Parser::make_LBRACE(yyextra->where); }
+"}"                         { --yyextra->braces; return Parser::make_RBRACE(yyextra->where); }
 ","                         { return Parser::make_COMMA(yyextra->where); }
 ";"                         { return Parser::make_SEMI(yyextra->where); }
 

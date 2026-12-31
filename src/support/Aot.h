@@ -32,7 +32,8 @@ namespace fminus::aot
         Assembly,
     };
 
-    // Generates machine code for `module`, which prepareModule set up for `machine`, into `path` ("-": stdout).
+    // Generates machine code for `module`, which prepareModule set up for `machine`, into `path` ("-": stdout). Code
+    // that would take too much of a thread's stack (opt/LongChains.h, PlainCode) is an error, and no file is left.
     llvm::Error emitFile(llvm::Module& module, llvm::TargetMachine& machine, const std::string& path, FileKind kind);
 
     // What linkExecutable links with, and how it found each part: what `fminus --print-runtime` prints.

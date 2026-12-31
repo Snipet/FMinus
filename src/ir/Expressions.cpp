@@ -25,6 +25,8 @@ namespace fminus::ir::detail
     // of a ?: then.
     Lowering::Value Lowering::lower(const ast::Expr& expr)
     {
+        if (relowering_ > 0)
+            ++deferCopies_.nodes;
         const std::size_t reported = diagnostics_.errors().size();
         const std::optional<bool> given = std::exchange(doubleArithmetic_, std::nullopt);
         const bool text = std::exchange(stringWanted_, false);

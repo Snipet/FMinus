@@ -22,6 +22,7 @@
 #include "opt/BoundsCheck.h"
 #include "opt/KnobVersioning.h"
 #include "opt/LoopBudget.h"
+#include "support/DeepStack.h"
 #include "support/HostTarget.h"
 
 #include <llvm/IR/LLVMContext.h>
@@ -187,7 +188,7 @@ namespace fminus::ir
             if (!reserved(opt::kBoundsSymbol, "the bounds checks reserve", "their record"))
                 opt::boundsGlobal(*module);
         }
-        detail::Lowering(*module, diagnostics, options).lower(program);
+        onDeepStack([&] { detail::Lowering(*module, diagnostics, options).lower(program); });   // it recurses
         if (diagnostics.hasErrors())
             return nullptr;
         return module;

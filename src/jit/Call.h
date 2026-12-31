@@ -71,8 +71,8 @@ namespace fminus
         std::string thunkName(llvm::StringRef function);
 
         // The thunk of `function`, which returns `result` and takes `parameters`, compiled into `jit` as a module of
-        // its own, on this thread (a module of one small function: about a millisecond). `function` must be one the
-        // JIT has: look it up first, so that a name it lacks is that lookup's error. One thunk a function a JIT: a
+        // its own before this returns (a module of one small function: about a millisecond). `function` must be one
+        // the JIT has: look it up first, so that a name it lacks is that lookup's error. One thunk a function a JIT: a
         // second for the same function is LLVM's error, a duplicate definition.
         llvm::Expected<Thunk> callThunk(Jit& jit, llvm::StringRef function, CallType result,
                                         llvm::ArrayRef<CallType> parameters);
