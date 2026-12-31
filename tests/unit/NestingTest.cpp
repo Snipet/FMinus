@@ -61,6 +61,7 @@ namespace
         return repeated(count, [&](int) { return piece; });
     }
 
+#if FMINUS_HAS_JSON   // its one caller is the json_read case below; unused, and so an error, in a build without JSON
     // Modules M0, a float, to M<count>, each of `fields` of the one before.
     std::string doubled(int count, int fields)
     {
@@ -70,6 +71,7 @@ namespace
                           }) + "};\n";
                });
     }
+#endif
 
     // How much of the calling thread's stack has been used, in MB; 0 where nothing here can tell.
     std::size_t stackTouched()
